@@ -1,0 +1,48 @@
+-- Copyright 2026 Buddy Code contributors
+-- SPDX-License-Identifier: MIT
+--
+-- Loop invariants the crate's proofs need.
+--
+-- A `for` loop's invariant is given here, one field per loop, as a function
+-- from the loop's state record to the proposition it keeps. `buddy-next/scripts/rattle-prove.sh`
+-- passes this file as `--antt Invariants.antt=...`, which it did not do until
+-- now: without the flag the prover reads no invariant and every loop is `⊤`,
+-- so a contract about a loop silently becomes unprovable.
+--
+-- `paths::fold_pieces` keeps only names in `parts`, which is the property
+-- that makes the resolved path stay under its root.
+--
+-- The invariant is `All parts IsName`: every element of the vector's model is a
+-- name. The body changes `parts` in one of three ways — not at all, by `take`
+-- (a `..` popped), or by `++ [other]` (a name pushed) — and `specs.Lemmas`
+-- has the two facts those steps need.
+
+from RattleGenerated.Prelude use ThisTarget, ⊤
+
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.buddy.crate.given use paths-fold_pieces-given, spawn-spawn_capture-given,
+    spawn-spawn_capture-address_of-status-given
+from Rattle.buddy.specs use All, IsName
+
+abbrev pub paths-fold_pieces {𝓁} : paths-fold_pieces-given {𝓁, _}
+paths-fold_pieces = record { loop-piece = λ it. All it.parts (λ piece. IsName piece.now) }
+
+-- `spawn::spawn_capture`'s three loops need no property: they walk a vector of
+-- descriptors and a list of bytes, and the `Vec` range facts already say what
+-- the prover needs about them. The fields are `⊤` so that the record exists.
+abbrev pub spawn-spawn_capture {𝓁} : spawn-spawn_capture-given {𝓁, _}
+spawn-spawn_capture = record {
+    loop-open_fds = λ _. ⊤;
+    loop-index = λ _. ⊤;
+    loop-fd = λ _. ⊤;
+}
+
+-- `waitpid` takes `&mut status`, and turning a local into a raw pointer has no
+-- rule of its own. This is the by-hand statement for it.
+abbrev pub spawn-spawn_capture-address_of-status {𝓁} :
+    spawn-spawn_capture-address_of-status-given {𝓁, _}
+spawn-spawn_capture-address_of-status = record {
+    requires = λ _. ⊤;
+    ensures = λ _ _. ⊤;
+}

@@ -1,0 +1,696 @@
+// agent.rt — the bounded ReAct loop.
+// Plain English: This is the agent loop: ask the model, run one tool, feed back the result, and stop at finish or the budget.
+//
+// plan → tool → observe → … → finish, in strict JSON. The loop is bounded by
+// construction: `max_steps` bounds the main loop and the wrap-up adds at most
+// two more model calls, so termination does not depend on the model.
+
+#![dialect(Rust)]
+
+use crate::brain::{GwError, Message, Router};
+use crate::json::{self, Json};
+use crate::protocol::{self, ProtocolError};
+use crate::tokens::{estimate_tokens, Ledger};
+use crate::tools::{clip, Dispatcher, Observation, ToolSpec};
+
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    pub max_steps: usize,
+    pub max_tokens: usize,
+    pub max_observation_chars: usize,
+    /// Opt-in only: write unparsed completions to .buddy/last-model-reply.txt.
+    pub debug_raw: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> AgentConfig {
+        AgentConfig { max_steps: 25, max_tokens: 1200, max_observation_chars: 4000, debug_raw: false }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepRecord {
+    pub index: usize,
+    pub tool: String,
+    pub args: Json,
+    pub observation: Option<String>,
+    pub error: Option<String>,
+    pub model: String,
+    pub gateway: String,
+    pub latency_ms: u64,
+    pub repaired: bool,
+    pub forced: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunResult {
+    pub finished: bool,
+    pub result: Option<Json>,
+    pub steps: Vec<StepRecord>,
+    pub ledger: Ledger,
+    pub failure: Option<String>,
+}
+
+pub const TRUNCATION_MSG: &str = "PROTOCOL ERROR: your reply was CUT OFF by the output token limit before the JSON closed — the payload did not fit in one reply. Do NOT rewrite the same big payload. Respond again with EXACTLY ONE complete JSON object and make it fit: call the same tool with a payload of ≤1200 characters (for a large file: fs_write the first ≤1200 characters, then fs_append the rest in follow-up calls of ≤1200 characters each), or do a smaller step. No other text.";
+
+pub const GENERIC_MSG: &str = "PROTOCOL ERROR: your reply was not a single JSON object with a \"tool\" key. Respond again with EXACTLY ONE JSON object: {\"tool\":\"<name>\",\"args\":{...}} or {\"tool\":\"finish\",\"result\":...}. No other text.";
+
+pub const BUDGET_WARNING: &str = "BUDGET WARNING: only 2 steps remain. Wrap up NOW — at most one more short tool call, then finish with your report.";
+
+pub const FINAL_STEP: &str = "FINAL STEP: this is your last step. Do NOT call a tool. Respond with {\"tool\":\"finish\",\"result\":...} where result is your complete final report based on what you have gathered.";
+
+pub const BUDGET_EXHAUSTED: &str = "BUDGET EXHAUSTED: stop calling tools immediately. Reply with EXACTLY ONE JSON object: {\"tool\":\"finish\",\"result\":\"<your complete final report based on what you gathered so far>\"}. A partial answer is required — report what you know now.";
+
+pub const SAY_STEP_MSG: &str = "You replied in prose. Do not reply in prose. Send your final answer as EXACTLY ONE JSON object: {\"tool\":\"say\",\"message\":\"<your final answer>\"}. If you cannot finish, say that in the message. No other text.";
+
+/// The protocol preamble plus the tool menu.
+pub fn system_prompt(tools: &[ToolSpec], extra: &str) -> String {
+    let menu = crate::tools::describe_tools(tools);
+    let mut prompt = String::new();
+    prompt.push_str("You are Buddy Code, an autonomous software engineering agent.\n");
+    prompt.push_str("You work in strict JSON protocol steps. At each step respond with EXACTLY ONE JSON object and nothing else:\n");
+    prompt.push_str("  {\"tool\":\"<tool-name>\",\"args\":{...}}   to call a tool, or\n");
+    prompt.push_str("  {\"tool\":\"finish\",\"result\":{...}}      when the task is complete, or\n");
+    prompt.push_str("  {\"tool\":\"say\",\"message\":\"...\"}      to answer a question and end the turn.\n");
+    prompt.push_str("Available tools:\n");
+    prompt.push_str(&menu);
+    prompt.push('\n');
+    prompt.push_str("Rules: never invent tool results. Read before you judge. Prefer fewer, higher-quality steps. JSON only — no markdown fences, no prose.");
+    if !extra.trim().is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(extra);
+    }
+    prompt
+}
+
+/// `say` and `finish` both end a turn; the original treats them alike.
+fn is_finish(tool: &str) -> bool {
+    tool == "finish" || tool == "say"
+}
+
+/// The reply text: `message` for `say`, `result` for `finish`, and either when
+/// the model mixes them up.
+fn finish_payload(step: &crate::protocol::Step) -> Json {
+    if let Some(message) = step.args.get("message") {
+        return message.clone();
+    }
+    match &step.result {
+        Some(value) => value.clone(),
+        None => step.args.clone(),
+    }
+}
+
+fn chars_in(messages: &[Message]) -> usize {
+    messages.iter().map(|m| m.content.chars().count()).sum()
+}
+
+/// A final answer may be prose, but an attempted tool call may not be prose.
+/// This deliberately rejects any text carrying JSON syntax, so a malformed
+/// tool call is never smuggled through as a final answer.
+fn is_plain_prose(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('{')
+        && !trimmed.contains('[')
+        && !trimmed.contains('`')
+        && !protocol::looks_truncated(trimmed)
+}
+
+/// Preserve the completion that could not be parsed, without request headers,
+/// prompts or credentials. This is opt-in only and never fails the run.
+fn save_raw_reply(root: &str, text: &str, debug: bool) {
+    if !debug {
+        return;
+    }
+    let directory = format!("{}/.buddy", root);
+    let _ = std::fs::create_dir_all(&directory);
+    let mut safe = String::with_capacity(text.len());
+    for segment in text.split_inclusive('\n') {
+        let line = segment.trim_end_matches('\n');
+        let lower = line.to_ascii_lowercase();
+        let secret = lower.contains("authorization:")
+            || lower.contains("api_key")
+            || lower.contains("bearer ")
+            || lower.contains("sk-")
+            || lower.contains("ghp_")
+            || lower.contains("xoxb-");
+        if secret {
+            safe.push_str("[redacted line]");
+        } else {
+            safe.push_str(line);
+        }
+        if segment.ends_with('\n') {
+            safe.push('\n');
+        }
+    }
+    let _ = std::fs::write(format!("{}/last-model-reply.txt", directory), safe);
+}
+
+/// Keep the model's text visible in the failure without saving it unless the
+/// debug flag is on.
+fn failure_with_text(reason: &str, text: &str) -> GwError {
+    let shown = clip(text.trim(), 500);
+    let shown = if shown.is_empty() { "(empty reply)" } else { shown.as_str() };
+    GwError::Network(format!("protocol violation after repair: {}; model said: {}", reason, shown))
+}
+
+/// Ask for one step, repairing a malformed reply at most twice.
+fn ask_step(
+    router: &mut Router,
+    history: &mut Vec<Message>,
+    config: &AgentConfig,
+    ledger: &mut Ledger,
+    root: &str,
+    can_ask_say: bool,
+    debug_raw: bool,
+) -> Result<(protocol::Step, String, String, u64, bool), GwError> {
+    let before = chars_in(history);
+    let reply = router.chat(history, config.max_tokens)?;
+    ledger.record(reply.usage, before, reply.text.chars().count());
+
+    let mut repaired = false;
+    match protocol::parse_step(&reply.text) {
+        Ok(step) => return Ok((step, reply.model, reply.gateway, reply.latency_ms, repaired)),
+        Err(first_error) => {
+            let truncated = reply.truncated || protocol::looks_truncated(&reply.text);
+            let first_text = reply.text.clone();
+            save_raw_reply(root, &first_text, debug_raw);
+            if first_error == ProtocolError::NoValue
+                && !truncated
+                && can_ask_say
+                && is_plain_prose(&first_text)
+            {
+                history.push(Message::assistant(&clip(&first_text, 700)));
+                history.push(Message::user(SAY_STEP_MSG));
+                let before_say = chars_in(history);
+                let say_reply = match router.chat(history, config.max_tokens) {
+                    Ok(value) => value,
+                    Err(error) => return Err(failure_with_text(&error.message(), &first_text)),
+                };
+                ledger.record(say_reply.usage, before_say, say_reply.text.chars().count());
+                save_raw_reply(root, &say_reply.text, debug_raw);
+                return match protocol::parse_step(&say_reply.text) {
+                    Ok(step) if is_finish(&step.tool) => {
+                        Ok((step, say_reply.model, say_reply.gateway, say_reply.latency_ms, true))
+                    }
+                    Ok(_) => Err(failure_with_text("expected a say step", &say_reply.text)),
+                    Err(error) => Err(failure_with_text(error.reason(), &say_reply.text)),
+                };
+            }
+            if first_error == ProtocolError::InvalidArgs {
+                return Err(failure_with_text(first_error.reason(), &first_text));
+            }
+            history.push(Message::assistant(&clip(&first_text, 700)));
+            history.push(Message::user(if truncated { TRUNCATION_MSG } else { GENERIC_MSG }));
+
+            let boost = if truncated { (config.max_tokens * 2).min(6000) } else { config.max_tokens };
+            let before_retry = chars_in(history);
+            let retry = match router.chat(history, boost) {
+                Ok(value) => value,
+                Err(error) => return Err(failure_with_text(&error.message(), &first_text)),
+            };
+            ledger.record(retry.usage, before_retry, retry.text.chars().count());
+            repaired = true;
+
+            match protocol::parse_step(&retry.text) {
+                Ok(step) => Ok((step, retry.model, retry.gateway, retry.latency_ms, repaired)),
+                Err(second_error) => {
+                    save_raw_reply(root, &retry.text, debug_raw);
+                    if truncated && protocol::looks_truncated(&retry.text) {
+                        history.push(Message::assistant(&clip(&retry.text, 700)));
+                        history.push(Message::user(TRUNCATION_MSG));
+                        let before_third = chars_in(history);
+                        let third = router.chat(history, boost)?;
+                        ledger.record(third.usage, before_third, third.text.chars().count());
+                        match protocol::parse_step(&third.text) {
+                            Ok(step) => Ok((step, third.model, third.gateway, third.latency_ms, true)),
+                            Err(third_error) => {
+                                save_raw_reply(root, &third.text, debug_raw);
+                                history.truncate(history.len().saturating_sub(4));
+                                let reason = if third_error == ProtocolError::Empty {
+                                    "empty reply"
+                                } else {
+                                    third_error.reason()
+                                };
+                                Err(failure_with_text(reason, &third.text))
+                            }
+                        }
+                    } else {
+                        history.truncate(history.len().saturating_sub(2));
+                        Err(failure_with_text(second_error.reason(), &retry.text))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn call_count(counts: &[(String, usize)], tool: &str) -> usize {
+    counts.iter().find(|(name, _)| name == tool).map(|(_, n)| *n).unwrap_or(0)
+}
+
+fn bump(counts: &mut Vec<(String, usize)>, tool: &str) {
+    if let Some(entry) = counts.iter_mut().find(|(name, _)| name == tool) {
+        entry.1 += 1;
+    } else {
+        counts.push((tool.to_string(), 1));
+    }
+}
+
+/// Run the loop. Never panics on model output; a gateway failure ends the run
+/// with `finished = false` and a reason.
+// Plain English: This is the whole loop: ask for a step, run one tool, add the observation, repeat.
+pub fn run(
+    router: &mut Router,
+    dispatcher: &Dispatcher,
+    system: &str,
+    task: &str,
+    config: &AgentConfig,
+) -> RunResult {
+    let tools = crate::tools::catalog();
+    let mut history = vec![Message::system(&system_prompt(&tools, system)), Message::user(task)];
+    let mut steps: Vec<StepRecord> = Vec::new();
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    let mut ledger = Ledger::new();
+    let mut did_work = false;
+
+    for index in 1..=config.max_steps {
+        // A stop is only safe at a step boundary: the previous step's writes
+        // have landed, and nothing is half-applied.
+        if crate::signals::interrupted() {
+            return RunResult {
+                finished: false,
+                result: None,
+                steps,
+                ledger,
+                failure: Some("cancelled: interrupted by SIGINT at a step boundary".to_string()),
+            };
+        }
+        let (step, model, gateway, latency_ms, repaired) = match ask_step(
+            router,
+            &mut history,
+            config,
+            &mut ledger,
+            &dispatcher.root,
+            did_work,
+            config.debug_raw,
+        ) {
+            Ok(parts) => parts,
+            Err(error) => {
+                steps.push(StepRecord {
+                    index,
+                    tool: String::new(),
+                    args: Json::Null,
+                    observation: None,
+                    error: Some(error.message()),
+                    model: String::new(),
+                    gateway: String::new(),
+                    latency_ms: 0,
+                    repaired: false,
+                    forced: false,
+                });
+                return RunResult {
+                    finished: false,
+                    result: None,
+                    steps,
+                    ledger,
+                    failure: Some(error.message()),
+                };
+            }
+        };
+
+        if is_finish(&step.tool) {
+            let payload = finish_payload(&step);
+            steps.push(StepRecord {
+                index,
+                tool: step.tool,
+                args: step.args,
+                observation: None,
+                error: None,
+                model,
+                gateway,
+                latency_ms,
+                repaired,
+                forced: false,
+            });
+            return RunResult { finished: true, result: Some(payload), steps, ledger, failure: None };
+        }
+
+        let spec = crate::tools::find_tool(&step.tool);
+        let observation = match spec {
+            None => Observation {
+                ok: false,
+                text: format!("unknown tool \"{}\"", step.tool),
+            },
+            Some(spec) => match spec.max_calls {
+                Some(cap) if call_count(&counts, &step.tool) >= cap => Observation {
+                    ok: false,
+                    text: format!(
+                        "ERROR: tool \"{}\" already used {}/{} times this run. Choose a different approach or finish.",
+                        step.tool,
+                        call_count(&counts, &step.tool),
+                        cap
+                    ),
+                },
+                _ => {
+                    bump(&mut counts, &step.tool);
+                    dispatcher.dispatch(&step.tool, &step.args)
+                }
+            },
+        };
+
+        let observation_text = clip(&observation.text, config.max_observation_chars);
+        if observation.ok
+            && matches!(
+                step.tool.as_str(),
+                "fs_write" | "fs_append" | "fs_replace" | "fs_edit" | "multi_edit" | "bash" | "test"
+            )
+        {
+            did_work = true;
+        }
+        let shown_observation = if step.tool == "test" {
+            observation_text.clone()
+        } else {
+            clip(&observation_text, 200)
+        };
+        steps.push(StepRecord {
+            index,
+            tool: step.tool.clone(),
+            args: step.args.clone(),
+            observation: Some(shown_observation),
+            error: if observation.ok { None } else { Some(observation_text.clone()) },
+            model,
+            gateway,
+            latency_ms,
+            repaired,
+            forced: false,
+        });
+
+        history.push(Message::assistant(&json::object(vec![
+            ("tool", Json::Str(step.tool.clone())),
+            ("args", step.args.clone()),
+        ])
+        .to_string()));
+        history.push(Message::user(&format!(
+            "TOOL OBSERVATION:\n{}\n\nContinue with the next JSON step.",
+            observation_text
+        )));
+
+        let remaining = config.max_steps.saturating_sub(index);
+        if remaining == 2 {
+            history.push(Message::user(BUDGET_WARNING));
+        } else if remaining == 1 {
+            history.push(Message::user(FINAL_STEP));
+        }
+    }
+
+    // Budget exhausted: one forced wrap-up turn, tools off the table.
+    history.push(Message::user(BUDGET_EXHAUSTED));
+    let before = chars_in(&history);
+    match router.chat(&history, config.max_tokens) {
+        Ok(reply) => {
+            ledger.record(reply.usage, before, reply.text.chars().count());
+            match protocol::parse_step(&reply.text) {
+                Ok(step) if is_finish(&step.tool) => {
+                    let payload = finish_payload(&step);
+                    steps.push(StepRecord {
+                        index: config.max_steps + 1,
+                        tool: "finish".to_string(),
+                        args: Json::Null,
+                        observation: Some("(final report delivered on the forced wrap-up turn)".to_string()),
+                        error: None,
+                        model: reply.model,
+                        gateway: reply.gateway,
+                        latency_ms: reply.latency_ms,
+                        repaired: false,
+                        forced: true,
+                    });
+                    RunResult { finished: true, result: Some(payload), steps, ledger, failure: None }
+                }
+                _ => RunResult {
+                    finished: false,
+                    result: None,
+                    steps,
+                    ledger,
+                    failure: Some("forced wrap-up did not produce a finish".to_string()),
+                },
+            }
+        }
+        Err(error) => RunResult { finished: false, result: None, steps, ledger, failure: Some(error.message()) },
+    }
+}
+
+/// A rough token cost of a prompt, used by callers that budget context.
+pub fn prompt_tokens(messages: &[Message]) -> usize {
+    messages.iter().map(|m| estimate_tokens(m.content.chars().count())).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain::{ChatReply, Gateway};
+    use crate::policy::{DefaultMode, Policy};
+    use crate::tools::Dispatcher;
+    use std::cell::Cell;
+
+    struct Scripted {
+        replies: Vec<String>,
+        cursor: Cell<usize>,
+        name: String,
+    }
+
+    impl Gateway for Scripted {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn model(&self) -> String {
+            "scripted".to_string()
+        }
+        fn chat(&self, _messages: &[Message], _max_tokens: usize) -> Result<ChatReply, GwError> {
+            let index = self.cursor.get();
+            self.cursor.set(index + 1);
+            if index >= self.replies.len() {
+                return Err(GwError::Network("script exhausted".to_string()));
+            }
+            let text = self.replies[index].clone();
+            Ok(ChatReply {
+                text,
+                model: "scripted".to_string(),
+                gateway: self.name.clone(),
+                latency_ms: 1,
+                usage: None,
+                truncated: false,
+            })
+        }
+    }
+
+    fn scripted(replies: &[&str]) -> Router {
+        let gateway = Box::new(Scripted {
+            replies: replies.iter().map(|r| r.to_string()).collect(),
+            cursor: Cell::new(0),
+            name: "scripted".to_string(),
+        });
+        Router::new(vec![gateway], vec!["scripted".to_string()], 2, 1000)
+    }
+
+    fn echo_shell(_command: &str) -> Observation {
+        Observation { ok: true, text: "ran".to_string() }
+    }
+
+    fn dispatcher(root: &str) -> Dispatcher<'static> {
+        Dispatcher {
+            root: root.to_string(),
+            policy: Policy::from_rules(&["*"], &[], DefaultMode::Allow),
+            shell: &echo_shell,
+            approver: None,
+            max_output_chars: 2000,
+            max_search_hits: 10,
+            max_list_entries: 20,
+        }
+    }
+
+    fn temp_root(name: &str) -> String {
+        let root = format!("{}/buddy-agent-test-{}", std::env::temp_dir().as_path().display(), name);
+        let _ = std::fs::remove_dir_all(root.clone());
+        std::fs::create_dir_all(root.clone()).unwrap();
+        root
+    }
+
+    #[test]
+    fn finishes_on_the_first_step() {
+        let mut router = scripted(&["{\"tool\":\"finish\",\"result\":{\"ok\":true}}"]);
+        let root = temp_root("finish");
+        let dispatcher = dispatcher(&root);
+        let config = AgentConfig::default();
+        let result = run(&mut router, &dispatcher, "", "do it", &config);
+        assert!(result.finished);
+        assert_eq!(result.result.unwrap().bool_or("ok", false), true);
+        assert_eq!(result.steps.len(), 1);
+    }
+
+    #[test]
+    fn say_ends_the_turn_like_finish() {
+        let mut router = scripted(&["{\"tool\":\"say\",\"message\":\"done: 3 files\"}"]);
+        let root = temp_root("say");
+        let dispatcher = dispatcher(&root);
+        let config = AgentConfig::default();
+        let result = run(&mut router, &dispatcher, "", "say something", &config);
+        assert!(result.finished);
+        let payload = result.result.unwrap();
+        assert_eq!(payload.as_str(), Some("done: 3 files"));
+        assert_eq!(result.steps.len(), 1);
+    }
+
+    #[test]
+    fn invalid_tool_arguments_are_rejected_and_the_raw_reply_is_saved() {
+        let mut router = scripted(&[
+            "{\"tool\":\"fs_read\",\"args\":[]}",
+            "{\"tool\":\"fs_read\",\"args\":[]}",
+        ]);
+        let root = temp_root("raw-invalid");
+        let dispatcher = dispatcher(&root);
+        let config = AgentConfig { max_steps: 25, max_tokens: 1200, max_observation_chars: 4000, debug_raw: true };
+        let result = run(&mut router, &dispatcher, "", "read a", &config);
+        assert!(!result.finished);
+        assert!(result.failure.unwrap().contains("arguments must be an object"));
+        let raw = std::fs::read_to_string(format!("{}/.buddy/last-model-reply.txt", root)).unwrap();
+        assert_eq!(raw, "{\"tool\":\"fs_read\",\"args\":[]}");
+    }
+
+    #[test]
+    fn prose_after_a_successful_edit_is_reasked_as_a_say_step() {
+        let mut router = scripted(&[
+            "{\"tool\":\"fs_write\",\"args\":{\"path\":\"a.txt\",\"content\":\"hi\"}}",
+            "I wrote a.txt.",
+            "{\"tool\":\"say\",\"message\":\"I wrote a.txt.\"}",
+        ]);
+        let root = temp_root("prose-final");
+        let dispatcher = dispatcher(&root);
+        let config = AgentConfig { max_steps: 25, max_tokens: 1200, max_observation_chars: 4000, debug_raw: true };
+        let result = run(&mut router, &dispatcher, "", "write a", &config);
+        assert!(result.finished);
+        assert_eq!(result.result.unwrap().as_str(), Some("I wrote a.txt."));
+        let raw = std::fs::read_to_string(format!("{}/.buddy/last-model-reply.txt", root)).unwrap();
+        assert_eq!(raw, "{\"tool\":\"say\",\"message\":\"I wrote a.txt.\"}");
+    }
+
+    #[test]
+    fn prose_that_cannot_be_reasked_keeps_finished_false() {
+        let mut router = scripted(&[
+            "{\"tool\":\"fs_write\",\"args\":{\"path\":\"a.txt\",\"content\":\"hi\"}}",
+            "I could not finish",
+        ]);
+        let root = temp_root("prose-fail");
+        let dispatcher = dispatcher(&root);
+        let result = run(&mut router, &dispatcher, "", "write a", &AgentConfig::default());
+        assert!(!result.finished);
+        assert!(result.failure.unwrap().contains("I could not finish"));
+    }
+
+    #[test]
+    fn raw_reply_is_not_saved_without_the_debug_flag() {
+        let root = temp_root("raw-off");
+        save_raw_reply(&root, "I could not finish", false);
+        assert!(std::fs::read_to_string(format!("{}/.buddy/last-model-reply.txt", root)).is_err());
+    }
+
+    #[test]
+    fn invalid_tool_after_an_edit_is_not_salvaged_as_prose() {
+        let mut router = scripted(&[
+            "{\"tool\":\"fs_write\",\"args\":{\"path\":\"a.txt\",\"content\":\"hi\"}}",
+            "{\"tool\":\"fs_read\",\"args\":[]}",
+            "I wrote a.txt.",
+        ]);
+        let root = temp_root("invalid-not-prose");
+        let dispatcher = dispatcher(&root);
+        let result = run(&mut router, &dispatcher, "", "write a", &AgentConfig::default());
+        assert!(!result.finished);
+        assert!(result.failure.unwrap().contains("arguments must be an object"));
+    }
+
+    #[test]
+    fn raw_reply_redacts_credential_lines() {
+        let root = temp_root("raw-redact");
+        save_raw_reply(
+            &root,
+            "finished\nAuthorization: Bearer sk-secret\napi_key=ghp_secret\n",
+            true,
+        );
+        let raw = std::fs::read_to_string(format!("{}/.buddy/last-model-reply.txt", root)).unwrap();
+        assert_eq!(raw, "finished\n[redacted line]\n[redacted line]\n");
+    }
+
+    #[test]
+    fn repairs_one_malformed_reply() {
+        let mut router = scripted(&["I think we should read the file", "{\"tool\":\"finish\",\"result\":\"done\"}"]);
+        let root = temp_root("repair");
+        let dispatcher = dispatcher(&root);
+        let result = run(&mut router, &dispatcher, "", "go", &AgentConfig::default());
+        assert!(result.finished);
+        assert!(result.steps[0].repaired);
+        assert_eq!(result.steps[0].tool, "finish");
+    }
+
+    #[test]
+    fn runs_a_tool_then_finishes() {
+        let mut router = scripted(&[
+            "{\"tool\":\"fs_write\",\"args\":{\"path\":\"a.txt\",\"content\":\"hi\"}}",
+            "{\"tool\":\"fs_read\",\"args\":{\"path\":\"a.txt\"}}",
+            "{\"tool\":\"finish\",\"result\":\"read it\"}",
+        ]);
+        let root = temp_root("tools");
+        let dispatcher = dispatcher(&root);
+        let result = run(&mut router, &dispatcher, "", "write then read", &AgentConfig::default());
+        assert!(result.finished);
+        assert_eq!(result.steps.len(), 3);
+        assert_eq!(result.steps[1].observation.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn per_tool_cap_is_enforced() {
+        let mut replies: Vec<String> = Vec::new();
+        for _ in 0..20 {
+            replies.push("{\"tool\":\"bash\",\"args\":{\"command\":\"git status\"}}".to_string());
+        }
+        let refs: Vec<&str> = replies.iter().map(|r| r.as_str()).collect();
+        let mut router = scripted(&refs);
+        let root = temp_root("cap");
+        let dispatcher = dispatcher(&root);
+        let config = AgentConfig { max_steps: 20, max_tokens: 100, max_observation_chars: 500, debug_raw: false };
+        let result = run(&mut router, &dispatcher, "", "loop", &config);
+        // The 13th bash call is refused by the cap.
+        let refused = result
+            .steps
+            .iter()
+            .filter(|s| s.error.as_deref().map(|e| e.contains("already used")).unwrap_or(false))
+            .count();
+        assert!(refused >= 1, "expected a cap refusal, steps: {:?}", result.steps.len());
+    }
+
+    #[test]
+    fn budget_exhaustion_forces_a_wrap_up() {
+        let mut replies: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            replies.push("{\"tool\":\"fs_list\",\"args\":{\"path\":\".\"}}".to_string());
+        }
+        replies.push("{\"tool\":\"finish\",\"result\":\"partial\"}".to_string());
+        let refs: Vec<&str> = replies.iter().map(|r| r.as_str()).collect();
+        let mut router = scripted(&refs);
+        let root = temp_root("budget");
+        let dispatcher = dispatcher(&root);
+        let config = AgentConfig { max_steps: 2, max_tokens: 100, max_observation_chars: 500, debug_raw: false };
+        let result = run(&mut router, &dispatcher, "", "explore", &config);
+        assert!(result.finished);
+        assert!(result.steps.last().unwrap().forced);
+    }
+
+    #[test]
+    fn gateway_failure_ends_the_run_honestly() {
+        let mut router = scripted(&[]);
+        let root = temp_root("fail");
+        let dispatcher = dispatcher(&root);
+        let result = run(&mut router, &dispatcher, "", "x", &AgentConfig::default());
+        assert!(!result.finished);
+        assert!(result.failure.is_some());
+    }
+}

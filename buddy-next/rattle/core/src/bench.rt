@@ -1,0 +1,227 @@
+// bench.rt — in-process microbenchmarks, printed as JSON.
+// Plain English: This file measures the Rattle code with real loops so the comparison is reproducible.
+//
+// `buddy bench` exists so the Rattle implementation can be measured by the
+// same harness as the Node implementation, on the same corpus, with no shell
+// around it. Every number here is a wall-clock measurement of a real loop; none
+// is estimated.
+
+#![dialect(Rust)]
+
+use std::time::Instant;
+
+use crate::diff;
+use crate::json::{self, Json};
+use crate::plan::{Item, Plan, Status};
+use crate::policy::{DefaultMode, Policy};
+use crate::protocol;
+use crate::tokens;
+
+/// A corpus of replies the protocol parser must handle, in the shapes small
+/// free models actually produce.
+pub fn protocol_corpus() -> Vec<&'static str> {
+    vec![
+        "{\"tool\":\"fs_read\",\"args\":{\"path\":\"src/main.js\"}}",
+        "Sure! Here is the call: {\"tool\":\"bash\",\"args\":{\"command\":\"npm test\"}} — done.",
+        "```json\n{\"tool\":\"finish\",\"result\":{\"summary\":\"ok\"}}\n```",
+        "{\"tool\":\"fs_write\",\"args\":{\"path\":\"a.txt\",\"content\":\"line\\nwith }{ braces\"}}",
+        "{\"tool\":\"todo\",\"args\":{\"items\":[{\"id\":\"1\"},{\"id\":\"2\"}]},}",
+        "prose with no json at all, which must fail cleanly",
+    ]
+}
+
+/// The patch both implementations parse in `diff_ms`.
+pub const SAMPLE_DIFF: &str = "diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1,3 +1,4 @@\n keep\n-old\n+new\n+extra\n tail\n";
+
+fn millis(started: Instant) -> f64 {
+    started.elapsed().as_micros() as f64 / 1000.0
+}
+
+pub fn run(iterations: usize) -> Json {
+    let corpus = protocol_corpus();
+    let mut parsed = 0usize;
+    let mut failed = 0usize;
+
+    let last = corpus.len() - 1;
+    let started = Instant::now();
+    for _ in 0..iterations {
+        for (index, text) in corpus.iter().enumerate() {
+            let ok = protocol::extract_json(text).is_ok();
+            // The final entry is prose on purpose: a clean failure is a pass.
+            if ok != (index == last) {
+                parsed += 1;
+            } else {
+                failed += 1;
+            }
+        }
+    }
+    let protocol_ms = millis(started);
+
+    let policy = Policy::from_rules(
+        &["fs_write(docs/**)", "bash(git *)", "Bash(npm test)"],
+        &["fs_write(.env*)", "bash(rm *)"],
+        DefaultMode::Ask,
+    );
+    let read_args = json::object(vec![("path", Json::Str("docs/a.md".to_string()))]);
+    let write_args = json::object(vec![
+        ("path", Json::Str("docs/a.md".to_string())),
+        ("content", Json::Str("x".to_string())),
+    ]);
+    let started = Instant::now();
+    let mut allowed = 0usize;
+    for _ in 0..iterations {
+        if let crate::policy::Verdict::Allow = policy.decide("fs_write", &write_args) {
+            allowed += 1;
+        }
+        let _ = policy.decide("fs_read", &read_args);
+    }
+    let policy_ms = millis(started);
+
+    let sample = SAMPLE_DIFF;
+    let base = "keep\nold\ntail\n";
+    let started = Instant::now();
+    for _ in 0..iterations {
+        let hunks = diff::parse_hunks(sample);
+        let _ = diff::apply_hunks(base, &hunks);
+    }
+    let diff_ms = millis(started);
+
+    let started = Instant::now();
+    let mut glob_hits = 0usize;
+    for _ in 0..iterations {
+        if crate::policy::glob_match("docs/**", "docs/a/b.md") {
+            glob_hits += 1;
+        }
+    }
+    let glob_ms = millis(started);
+
+    let edit_root = format!("{}/buddy-bench-edit", std::env::temp_dir().as_path().display());
+    let _ = std::fs::create_dir_all(edit_root.clone());
+    let mut body = String::new();
+    for line in 0..80 {
+        body.push_str(&format!("line {}\n", line));
+    }
+    let _ = std::fs::write(format!("{}/body.txt", edit_root), body.as_bytes());
+    let edit_dispatcher = crate::tools::Dispatcher {
+        root: edit_root.clone(),
+        policy: Policy::from_rules(&["*"], &[], DefaultMode::Allow),
+        shell: &crate::tools::no_shell,
+        approver: None,
+        max_output_chars: 8_000,
+        max_search_hits: 10,
+        max_list_entries: 10,
+    };
+    let started = Instant::now();
+    for index in 0..iterations {
+        let (find, replace) = if index % 2 == 0 {
+            ("line 40", "line forty")
+        } else {
+            ("line forty", "line 40")
+        };
+        let args = json::object(vec![
+            ("path", Json::Str("body.txt".to_string())),
+            ("find", Json::Str(find.to_string())),
+            ("replace", Json::Str(replace.to_string())),
+        ]);
+        let _ = edit_dispatcher.dispatch("fs_replace", &args);
+    }
+    let edit_ms = millis(started);
+    let _ = std::fs::remove_dir_all(edit_root);
+
+    let plan = Plan::new(vec![
+        Item { id: "a".to_string(), title: "a".to_string(), status: Status::Done, deps: Vec::new() },
+        Item { id: "b".to_string(), title: "b".to_string(), status: Status::Pending, deps: vec!["a".to_string()] },
+        Item { id: "c".to_string(), title: "c".to_string(), status: Status::Pending, deps: vec!["b".to_string()] },
+    ]);
+    let started = Instant::now();
+    for _ in 0..iterations {
+        let _ = plan.order();
+        let _ = plan.next_ready();
+    }
+    let plan_ms = millis(started);
+
+    let file_count = iterations.min(300);
+    let temp = format!("{}/buddy-bench", std::env::temp_dir().as_path().display());
+    let _ = std::fs::create_dir_all(temp.clone());
+    let mut payload = String::new();
+    for _ in 0..256 {
+        payload.push('x');
+    }
+    let mut fs_bytes = 0usize;
+    let started = Instant::now();
+    for index in 0..file_count {
+        let file = format!("{}/f{}.txt", temp, index);
+        let _ = std::fs::write(file.clone(), payload.as_bytes());
+        if let Ok(text) = std::fs::read_to_string(file) {
+            fs_bytes += text.len();
+        }
+    }
+    let fs_ms = millis(started);
+    let _ = std::fs::remove_dir_all(temp);
+
+    // A throwaway repository, so both implementations run `git status` on the
+    // same amount of work instead of on whatever the current directory happens
+    // to contain.
+    let shell_root = format!("{}/buddy-bench-shell", std::env::temp_dir().as_path().display());
+    let _ = std::fs::create_dir_all(shell_root.clone());
+    let _ = crate::spawn::spawn_capture(&format!("git init -q {}", shell_root), 30_000, 8_000);
+    let previous = std::env::current_dir().ok();
+    let _ = std::env::set_current_dir(&shell_root);
+    let started = Instant::now();
+    for _ in 0..3 {
+        let _ = crate::spawn::spawn_capture("git status", 30_000, 8_000);
+    }
+    let shell_ms = millis(started);
+    if let Some(dir) = previous {
+        let _ = std::env::set_current_dir(dir);
+    }
+    let _ = std::fs::remove_dir_all(shell_root);
+
+    let started = Instant::now();
+    let mut tokens_total = 0usize;
+    for _ in 0..iterations {
+        for text in &corpus {
+            tokens_total += tokens::estimate_tokens(text.len());
+        }
+    }
+    let tokens_ms = millis(started);
+
+    json::object(vec![
+        ("implementation", Json::Str("rattle".to_string())),
+        ("iterations", Json::Num(iterations as f64)),
+        ("protocol_ms", Json::Num(round3(protocol_ms))),
+        ("protocol_ok", Json::Num(parsed as f64)),
+        ("protocol_failed", Json::Num(failed as f64)),
+        ("policy_ms", Json::Num(round3(policy_ms))),
+        ("policy_allowed", Json::Num(allowed as f64)),
+        ("diff_ms", Json::Num(round3(diff_ms))),
+        ("glob_ms", Json::Num(round3(glob_ms))),
+        ("glob_hits", Json::Num(glob_hits as f64)),
+        ("edit_ms", Json::Num(round3(edit_ms))),
+        ("fs_ms", Json::Num(round3(fs_ms))),
+        ("fs_files", Json::Num(file_count as f64)),
+        ("fs_bytes", Json::Num(fs_bytes as f64)),
+        ("shell_ms", Json::Num(round3(shell_ms))),
+        ("shell_runs", Json::Num(3.0)),
+        ("plan_ms", Json::Num(round3(plan_ms))),
+        ("tokens_ms", Json::Num(round3(tokens_ms))),
+        ("tokens_total", Json::Num(tokens_total as f64)),
+    ])
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bench_runs_and_reports_numbers() {
+        let report = run(2);
+        assert_eq!(report.str_or("implementation", ""), "rattle");
+        assert!(report.get("protocol_ms").is_some());
+        assert!(report.get("diff_ms").is_some());
+    }
+}

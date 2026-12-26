@@ -3,30 +3,30 @@
 ## 1. Where the tests live
 
 Rattle runs `#[test]` functions from the crate itself; there is no separate test
-directory and no test framework to install. Each module in `core/src/` ends
+directory and no test framework to install. Each module in `buddy-next/rattle/core/src/` ends
 with a `#[cfg(test)] mod tests` block, so a test sits next to the code it
 constrains and a change that breaks it fails the same build.
 
 ```
-core/src/json.rt     6 tests   scalars, structures, garbage, depth, strings, helpers
-core/src/protocol.rt 10 tests  direct, prose, fences, trailing commas, quotes, braces, errors, truncation, say
-core/src/policy.rt   6 tests   rule parsing, glob, deny-wins, default mode, domains, tool normalisation
-core/src/diff.rt     6 tests   metadata, digest, apply, mismatch, generation, big-input fallback
-core/src/tokens.rt   5 tests   estimate, OpenAI usage, Ollama usage, absent usage, ledger source
-core/src/plan.rt     6 tests   ordering, cycles, unknown deps, duplicates, readiness, JSON round trip
-core/src/config.rt   4 tests   defaults, overrides, malformed file, env expansion
-core/src/http.rt     8 tests   URL, response, garbage, chunked, truncation, SSE, https refusal
-core/src/brain.rt    4 tests   failover, breaker, rate-limit parking, all-failing
-core/src/tools.rt   10 tests   path escapes, write/read, replace-all, multi-edit atomicity,
+buddy-next/rattle/core/src/json.rt     6 tests   scalars, structures, garbage, depth, strings, helpers
+buddy-next/rattle/core/src/protocol.rt 10 tests  direct, prose, fences, trailing commas, quotes, braces, errors, truncation, say
+buddy-next/rattle/core/src/policy.rt   6 tests   rule parsing, glob, deny-wins, default mode, domains, tool normalisation
+buddy-next/rattle/core/src/diff.rt     6 tests   metadata, digest, apply, mismatch, generation, big-input fallback
+buddy-next/rattle/core/src/tokens.rt   5 tests   estimate, OpenAI usage, Ollama usage, absent usage, ledger source
+buddy-next/rattle/core/src/plan.rt     6 tests   ordering, cycles, unknown deps, duplicates, readiness, JSON round trip
+buddy-next/rattle/core/src/config.rt   4 tests   defaults, overrides, malformed file, env expansion
+buddy-next/rattle/core/src/http.rt     8 tests   URL, response, garbage, chunked, truncation, SSE, https refusal
+buddy-next/rattle/core/src/brain.rt    4 tests   failover, breaker, rate-limit parking, all-failing
+buddy-next/rattle/core/src/tools.rt   10 tests   path escapes, write/read, replace-all, multi-edit atomicity,
                                  runner detection, occurrence counting, denial, unknown tool
-core/src/shell.rt    6 tests   allowed shapes, rejects, writer flags, unknown programs, length,
+buddy-next/rattle/core/src/shell.rt    6 tests   allowed shapes, rejects, writer flags, unknown programs, length,
                                  normalisation
-core/src/spawn.rt    3 tests   exit decoding, refusal before the boundary, a vetted command
-core/src/agent.rt    7 tests   finish, say, repair, tool run, per-tool cap, budget wrap-up,
+buddy-next/rattle/core/src/spawn.rt    3 tests   exit decoding, refusal before the boundary, a vetted command
+buddy-next/rattle/core/src/agent.rt    7 tests   finish, say, repair, tool run, per-tool cap, budget wrap-up,
                                  gateway failure
-core/src/repl.rt     4 tests   slash parsing, help, result rendering, missing result
-core/src/text.rt     2 tests   ASCII folding, tool-name normalisation
-core/src/bench.rt    1 test    the benchmark itself runs
+buddy-next/rattle/core/src/repl.rt     4 tests   slash parsing, help, result rendering, missing result
+buddy-next/rattle/core/src/text.rt     2 tests   ASCII folding, tool-name normalisation
+buddy-next/rattle/core/src/bench.rt    1 test    the benchmark itself runs
                        ────────
                         88 tests
 ```
@@ -35,7 +35,7 @@ The same 88 functions run today under the host Rust compiler, which is how they
 are exercised while the Rattle bootstrap is unfinished:
 
 ```bash
-scripts/rustc-check.sh --test     # 88 passed; 0 failed
+buddy-next/scripts/rustc-check.sh --test     # 88 passed; 0 failed
 ```
 
 ## 2. Running them
@@ -43,9 +43,9 @@ scripts/rustc-check.sh --test     # 88 passed; 0 failed
 ### 2.1 Under the Rattle compiler, with no rustc and no Bazel
 
 ```bash
-scripts/rattle-test.sh                  # build the tests, run all 114
-scripts/rattle-test.sh --compare-mirror # also check the name sets agree
-scripts/rattle-test.sh --filter policy  # one module
+buddy-next/scripts/rattle-test.sh                  # build the tests, run all 114
+buddy-next/scripts/rattle-test.sh --compare-mirror # also check the name sets agree
+buddy-next/scripts/rattle-test.sh --filter policy  # one module
 ```
 
 Result, reproducible from a clean checkout with `build/native/libs` present:
@@ -58,10 +58,10 @@ The path is the compiler's own, run by hand. `interface`, `codegen-interface`,
 `bodies` and `object` all take `--tests`, which keeps the `#[test]` functions in
 the crate's object instead of discarding them; `test-list` writes one line per
 test, `<id> <name> <expected> [<text>]`, with the id the harness passes back in
-`argv[1]`. The harness is `tests/rattle-harness/plain.rt` (vendored from the compiler,
+`argv[1]`. The harness is `compare/tests/rattle-harness/plain.rt` (vendored from the compiler,
 Apache-2.0), whose `with_tests!(run_requested)` builtin expands to a call of each
 test, compiled as an ordinary program that depends on the test-bearing crate.
-`tests/rattle-harness/run_tests.sh` then runs each test **in a process of its own** and
+`compare/tests/rattle-harness/run_tests.sh` then runs each test **in a process of its own** and
 reads the exit status: 50 passed, 51 returned an error, 52 no such test, 132
 panicked (SIGILL), 133 out of room, 124 timeout.
 
@@ -88,19 +88,19 @@ fork costs about 3.8 ms, which is the same order as the test bodies themselves.
   tests that declare an `io` clause, because those need the log of system calls
   a proved program keeps. Buddy's tests have none, so the suite builds only the
   plain harness. A test with an `io` clause would need that harness added to
-  `tests/rattle-harness/`, and `docs/10-limitations.md` says so.
+  `compare/tests/rattle-harness/`, and `docs/10-limitations.md` says so.
 - **No `ForTests.antt`.** `--tests` reads one when the crate is being *proved*
   (it declares the tests to the logic). This crate is unproved, so the file is
   not consulted and does not exist.
-- **No Bazel.** `core/BUILD.bazel` still declares `rattle_test`, and it would
+- **No Bazel.** `buddy-next/rattle/core/BUILD.bazel` still declares `rattle_test`, and it would
   run the same tests under Bazel if Bazel were present. It is not present on
-  this machine; `scripts/rattle-test.sh` is the reproducible path and the two
+  this machine; `buddy-next/scripts/rattle-test.sh` is the reproducible path and the two
   do not disagree about anything except which driver prints the results.
 
 ### 2.3 Under the host compiler
 
 ```bash
-scripts/rattle-test.sh            # 114 passed
+buddy-next/scripts/rattle-test.sh            # 114 passed
 ```
 
 The mirror exists to isolate the port's design from the compiler: when a test
@@ -112,12 +112,12 @@ and pass: **16/16** CLI checks and **14/14** loop checks.
 
 Two suites compare the port against the original rather than against itself.
 
-**`tests/cli-surface.mjs`** (Node, no model, no network):
+**`compare/runner/cli-surface.mjs`** (Node, no model, no network):
 
 ```bash
-node tests/cli-surface.mjs build/native/buddy  # the Rattle binary
-node tests/cli-surface.mjs build/buddy-rustc   # the same sources through rustc
-node tests/e2e_loop.mjs build/native/buddy
+node compare/runner/cli-surface.mjs build/native/buddy  # the Rattle binary
+node compare/runner/cli-surface.mjs build/buddy-rustc   # the same sources through rustc
+node compare/runner/e2e_loop.mjs build/native/buddy
 ```
 
 It reads the original's command list from its own `--help`, runs every command
@@ -129,17 +129,17 @@ checks pass**, 33/38 verdicts agree, and the port is stricter on the other 5
 (`kill`, `pkill`, `bash -c`, `sh -c`, an unknown binary) which is the intended
 direction.
 
-**`bench/compare.mjs`** (Node, needs both implementations): the workloads in
+**`compare/bench/compare.mjs`** (Node, needs both implementations): the workloads in
 `08-benchmarks.md`. Same corpus, same rules, same machine, one table.
 
-**`bench/live_tasks.mjs`** (Node, needs network): four coding tasks run through
+**`compare/bench/live_tasks.mjs`** (Node, needs network): four coding tasks run through
 both implementations against one live model, each in a fresh workspace, each
 checked by an objective assertion on the resulting files. This is the only
 suite that exercises the whole loop — model call, protocol parse, tool
 dispatch, file write, verification — end to end. Results: `08-benchmarks.md`,
-`bench/live-results.json`.
+`compare/bench/live-results.json`.
 
-**`tests/e2e_loop.mjs`** (Node, no network): the whole loop on both
+**`compare/runner/e2e_loop.mjs`** (Node, no network): the whole loop on both
 implementations against a scripted model — read, edit, finish — plus the same
 task with writes not approved, where neither implementation may touch the file.
 `--approval` adds three checks on the interactive gate: the REPL prompts before
@@ -150,7 +150,7 @@ stop at the next step boundary with a "cancelled" line instead of hanging
 5,379 bytes against the original's 15,514 for the same task, which is the
 context gap in one number.
 
-The live and scripted suites lean on two helpers in `tests/`:
+The live and scripted suites lean on two helpers in `compare/tests/`:
 
 - `fake_model.mjs` — a local model server that answers in both dialects
   (OpenAI chat-completions and Ollama-native) from a policy function, so the
@@ -187,7 +187,7 @@ filesystem, policy or protocol call is mocked.
 
 ## 5. Equivalence testing against the original
 
-`bench/bench_original.mjs` and `buddy bench` share one corpus of six model
+`compare/bench/bench_original.mjs` and `buddy bench` share one corpus of six model
 replies and one rule set, so the two implementations can be compared on the same
 inputs:
 
@@ -200,7 +200,7 @@ inputs:
 | trailing comma | the repair pass |
 | prose only | the typed failure path |
 
-`tests/cli-surface.mjs` is the functional half: command surface, tool-name
+`compare/runner/cli-surface.mjs` is the functional half: command surface, tool-name
 parity with `CORE_TOOLS`, and 38 shell-policy verdicts compared against the
 original's own guard. It needs both trees and nothing else — no model, no
 network, no toolchain.

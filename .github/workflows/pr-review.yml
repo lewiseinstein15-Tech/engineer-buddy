@@ -27,7 +27,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          node reference/src/index.js pr-review \
+          node buddy-js/src/index.js pr-review \
             --repo "${{ github.repository }}" \
             --pr "${{ github.event.pull_request.number }}" \
             --repo-dir "$GITHUB_WORKSPACE"

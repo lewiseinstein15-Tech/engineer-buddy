@@ -1,0 +1,376 @@
+// repomap.rt — a compact map of the repository, for the system prompt.
+// Plain English: This file builds a short map of the repository so the model needs fewer exploration turns.
+//
+// A small model spends its first two or three turns on fs_list/fs_read just to
+// learn the shape of a repo. A map of `path: symbol, symbol` lines, ranked by
+// git churn, buys that orientation in about 2k characters. It is a hint, not
+// the tree: the tools remain the truth, and a stale map costs a re-read, not a
+// wrong edit.
+//
+// Extraction is line-based and regex-free on purpose — a map line only has to
+// be recognisable, and a hand-rolled prefix match is easier to reason about
+// than a pattern that silently stops matching one dialect of `export`.
+
+#![dialect(Rust)]
+
+use std::path::Path;
+
+pub const DEFAULT_MAX_CHARS: usize = 2800;
+pub const DEFAULT_MAX_FILES: usize = 150;
+pub const DEFAULT_SYMBOLS_PER_FILE: usize = 8;
+const MAX_FILE_BYTES: u64 = 400_000;
+const MAX_WALK_FILES: usize = 800;
+const MAX_WALK_DEPTH: usize = 6;
+const SKIP_DIRS: [&str; 8] = [".git", "node_modules", "target", "build", "dist", ".buddy", "vendor", ".venv"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Symbol {
+    pub name: String,
+    pub signature: String,
+}
+
+pub fn is_code(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "py" | "go" | "rs" | "rt" | "java" | "rb" | "php" | "c" | "h" | "cpp" | "hpp" | "cs" | "swift" | "kt"
+    )
+}
+
+/// Strip the declaration keywords so `export async function alpha() {` reads as
+/// `alpha()` — a map line is a hint, not a declaration dump.
+fn signature_of(line: &str, name: &str) -> String {
+    let mut text = line.trim().to_string();
+    loop {
+        let mut stripped = false;
+        for prefix in [
+            "export default ", "export ", "default ", "async ", "pub(crate) ", "pub ", "function* ", "function ", "class ",
+            "struct ", "enum ", "trait ", "interface ", "def ", "fn ", "func ", "const ", "let ", "var ",
+        ] {
+            if let Some(rest) = text.strip_prefix(prefix) {
+                text = rest.trim_start().to_string();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    if let Some(open) = text.find('(') {
+        if let Some(close) = matching_paren(&text, open) {
+            text = text[..=close].to_string();
+        }
+    } else if let Some(brace) = text.find('{') {
+        text = text[..brace].trim_end().to_string();
+    }
+    text = text.trim_end_matches(';').trim().to_string();
+    if let Some(equal) = text.find('=') {
+        let name_part = text[..equal].trim().to_string();
+        if !name_part.is_empty() && name_part == name {
+            text = name_part;
+        }
+    }
+    if text.is_empty() || text == name || text.ends_with('(') {
+        return name.to_string();
+    }
+    if text.chars().count() > 80 {
+        return format!("{}…", text.chars().take(79).collect::<String>());
+    }
+    text
+}
+
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (index, ch) in text.char_indices().skip_while(|(index, _)| *index < open) {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Top-level symbols of one file: indent-0 declarations only, deduped by name.
+pub fn symbols(rel: &str, content: &str) -> Vec<Symbol> {
+    if !is_code(rel) {
+        return Vec::new();
+    }
+    let mut found: Vec<Symbol> = Vec::new();
+    for line in content.lines().take(4000) {
+        if line.starts_with(char::is_whitespace) || line.trim().is_empty() {
+            continue;
+        }
+        if let Some(name) = declared_name(line) {
+            if found.iter().any(|symbol| symbol.name == name) {
+                continue;
+            }
+            found.push(Symbol { name: name.clone(), signature: signature_of(line, &name) });
+        }
+    }
+    found
+}
+
+fn declared_name(line: &str) -> Option<String> {
+    let text = line.trim_start();
+    for prefix in [
+        "export default function ", "export function ", "export default class ", "export class ", "export const ", "export async function ",
+        "async function ", "function ", "class ", "const ", "let ", "var ", "def ", "class ", "func ", "pub fn ", "pub struct ",
+        "pub enum ", "pub trait ", "fn ", "struct ", "enum ", "trait ", "interface ",
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let name: String = rest
+                .chars()
+                .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
+                .collect();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// Files under `root` that look like code, relative and `/`-separated.
+pub fn code_files(root: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    walk(root, "", 0, &mut files);
+    files.sort();
+    files
+}
+
+fn walk(root: &str, prefix: &str, depth: usize, files: &mut Vec<String>) {
+    if depth > MAX_WALK_DEPTH || files.len() >= MAX_WALK_FILES {
+        return;
+    }
+    let dir = if prefix.is_empty() { Path::new(root).to_path_buf() } else { Path::new(root).join(prefix) };
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    let mut names: Vec<(String, bool)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            let is_dir = entry.file_type().ok()?.is_dir();
+            Some((name, is_dir))
+        })
+        .collect();
+    names.sort();
+    for (name, is_dir) in names {
+        if files.len() >= MAX_WALK_FILES {
+            return;
+        }
+        let rel = if prefix.is_empty() { name.clone() } else { format!("{}/{}", prefix, name) };
+        if is_dir {
+            if SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            walk(root, &rel, depth + 1, files);
+        } else if is_code(&rel) {
+            files.push(rel);
+        }
+    }
+}
+
+fn shell_quote(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+/// Commit counts per file over the recent log, or an empty map without git.
+pub fn churn(root: &str) -> Vec<(String, usize)> {
+    let command = format!("git -C {} log -300 --name-only --pretty=format:", shell_quote(root));
+    let observation = crate::spawn::run(&command, &crate::shell::ShellConfig::default());
+    if !observation.ok {
+        return Vec::new();
+    }
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for line in observation.text.lines() {
+        let file = line.trim();
+        if file.is_empty() || !file.contains('.') {
+            continue;
+        }
+        match counts.iter_mut().find(|(name, _)| name == file) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((file.to_string(), 1)),
+        }
+    }
+    counts
+}
+
+fn churn_of(churn: &[(String, usize)], file: &str) -> usize {
+    churn.iter().find(|(name, _)| name == file).map(|(_, count)| *count).unwrap_or(0)
+}
+
+/// Files ranked by churn (most-changed first), then alphabetically.
+pub fn rank(files: &[String], churn: &[(String, usize)]) -> Vec<String> {
+    let mut ranked = files.to_vec();
+    ranked.sort_unstable_by(|left, right| {
+        churn_of(churn, right)
+            .cmp(&churn_of(churn, left))
+            .then_with(|| left.cmp(right))
+    });
+    ranked
+}
+
+/// Build the map text. Empty string when there is nothing to show.
+pub fn build(root: &str, max_chars: usize) -> String {
+    build_with(root, &code_files(root), &churn(root), max_chars, DEFAULT_MAX_FILES, DEFAULT_SYMBOLS_PER_FILE)
+}
+
+pub fn build_with(
+    root: &str,
+    files: &[String],
+    churn: &[(String, usize)],
+    max_chars: usize,
+    max_files: usize,
+    symbols_per_file: usize,
+) -> String {
+    let ranked: Vec<String> = rank(files, churn).into_iter().take(max_files).collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    for rel in &ranked {
+        let path = Path::new(root).join(rel);
+        let size = match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() <= MAX_FILE_BYTES => meta.len(),
+            _ => continue,
+        };
+        let _ = size;
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(_) => continue,
+        };
+        let found = symbols(rel, &content);
+        if found.is_empty() {
+            continue;
+        }
+        let shown: Vec<String> = found.iter().take(symbols_per_file).map(|symbol| symbol.signature.clone()).collect();
+        let line = format!("{}: {}", rel, shown.join(", "));
+        if used + line.chars().count() + 1 > max_chars {
+            if lines.is_empty() && max_chars >= 24 {
+                lines.push(format!("{}…", line.chars().take(max_chars - 1).collect::<String>()));
+            }
+            truncated = true;
+            break;
+        }
+        used += line.chars().count() + 1;
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let header = format!(
+        "Repo map — {} files{}{}. A hint, not the tree: use fs_list/fs_read/fs_search for the current truth.",
+        lines.len(),
+        if churn.is_empty() { "" } else { ", ranked by git churn" },
+        if truncated { " (capped — the most-changed files come first)" } else { "" }
+    );
+    let mut text = header;
+    for line in lines {
+        text.push('\n');
+        text.push_str(&line);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbols_are_read_from_indent_zero_only() {
+        let content = "export function add(a, b) {\n  function inner() {}\n}\n\nexport class Store {}\nconst LIMIT = 5;\n";
+        let found = symbols("a.js", content);
+        let names: Vec<&str> = found.iter().map(|symbol| symbol.name.as_str()).collect();
+        assert_eq!(names, vec!["add", "Store", "LIMIT"]);
+        assert_eq!(found[0].signature, "add(a, b)");
+        assert_eq!(found[1].signature, "Store");
+        assert_eq!(found[2].signature, "LIMIT");
+    }
+
+    #[test]
+    fn rattle_sources_are_recognised() {
+        // A .rt file declares its dialect inside the file; the extension decides
+        // the language, so it must be indexed without borrowing the .rs name.
+        assert!(is_code("a.rt"));
+        let rattle = symbols("a.rt", "pub fn build(root: &str) -> String {\n}\npub struct Map {}\n");
+        assert_eq!(rattle.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["build", "Map"]);
+        let rust = symbols("a.rs", "pub fn build(root: &str) -> String {\n}\npub struct Map {}\n");
+        assert_eq!(rust.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["build", "Map"]);
+    }
+
+    #[test]
+    fn other_languages_are_recognised() {
+        let python = symbols("a.py", "def load(path):\n    pass\nclass Thing:\n    pass\n");
+        assert_eq!(python.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["load", "Thing"]);
+        let rust = symbols("a.rs", "pub fn build(root: &str) -> String {\n}\npub struct Map {}\n");
+        assert_eq!(rust.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["build", "Map"]);
+        let go = symbols("a.go", "func Handle(w http.ResponseWriter) {\n}\n");
+        assert_eq!(go[0].name, "Handle");
+        assert!(symbols("notes.md", "function nope() {}").is_empty());
+    }
+
+    #[test]
+    fn ranking_follows_churn_then_name() {
+        let files = vec!["a.js".to_string(), "b.js".to_string(), "c.js".to_string()];
+        let churn = vec![("b.js".to_string(), 3), ("c.js".to_string(), 1)];
+        assert_eq!(rank(&files, &churn), vec!["b.js", "c.js", "a.js"]);
+        assert_eq!(rank(&files, &[]), vec!["a.js", "b.js", "c.js"]);
+    }
+
+    #[test]
+    fn the_map_is_capped_and_says_so() {
+        let root = format!("{}/buddy-repomap-{}", std::env::temp_dir().display(), std::process::id());
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for index in 0..20 {
+            std::fs::write(
+                Path::new(&root).join(format!("file{}.js", index)),
+                format!("export function fn{}() {{\n}}\n", index),
+            )
+            .unwrap();
+        }
+        std::fs::write(Path::new(&root).join("README.md"), "# not code").unwrap();
+        let map = build(&root, 200);
+        assert!(map.starts_with("Repo map — "), "{}", map);
+        assert!(map.contains("capped"), "{}", map);
+        assert!(map.chars().count() < 400, "{}", map);
+        assert!(!map.contains("README"), "{}", map);
+        let full = build(&root, DEFAULT_MAX_CHARS);
+        assert!(full.contains("file0.js: fn0()"), "{}", full);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_empty_tree_yields_no_map() {
+        let root = format!("{}/buddy-repomap-empty-{}", std::env::temp_dir().display(), std::process::id());
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(build(&root, DEFAULT_MAX_CHARS), "");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skip_directories_are_not_walked() {
+        let root = format!("{}/buddy-repomap-skip-{}", std::env::temp_dir().display(), std::process::id());
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(Path::new(&root).join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(Path::new(&root).join("src")).unwrap();
+        std::fs::write(Path::new(&root).join("node_modules/pkg/index.js"), "export const x = 1;").unwrap();
+        std::fs::write(Path::new(&root).join("src/app.js"), "export const y = 1;").unwrap();
+        let files = code_files(&root);
+        assert_eq!(files, vec!["src/app.js"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

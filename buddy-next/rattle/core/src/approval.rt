@@ -1,0 +1,181 @@
+// approval.rt — the one hook that lets an interactive run answer "ask".
+// Plain English: This file answers the policy question "a human is needed here" without knowing how the human is reached.
+//
+// The policy engine returns one of three verdicts. `allow` and `deny` need no
+// help; `ask` needs a human. Headless runs have nobody to ask, so they treat it
+// as `deny`. A terminal session hands the dispatcher an approver, and the tool
+// dispatcher consults it without knowing whether a human is on the other end.
+//
+// The approver is a field on the dispatcher, not a hook in a static. A static
+// hook needs interior mutability, and the only one Rattle offers for a function
+// pointer is `AtomicPtr` over a boxed one, because there is no
+// function-to-integer cast to put it in an atomic word. That costs `unsafe`,
+// and it costs more than the `unsafe` block: `set` frees the old box after
+// swapping, so a thread inside `ask` that loaded the old pointer can call a
+// freed allocation. A field has neither problem — there is no allocation to
+// free and no pointer to dereference — and it makes "is there an approver?" a
+// property of the session rather than of the process, which is also what the
+// tests want: no test can install an approver that another test sees.
+//
+// What is proved here, and what is not, is drawn along the same line. The
+// decision — verdict, whether the call is read-only, and the answer — is a pure
+// function, and `buddy-next/scripts/rattle-prove.sh --only approval` discharges every goal
+// about it. The call through the hook is not proved, and cannot be: Rattle
+// models a function pointer with no contract as `promising_nothing`, so calling
+// one may panic, and `#[never_panics]` on a function that calls a hook is a
+// false claim. `ask` therefore states only the property that holds without
+// knowing what the hook does: with no hook, the answer is no.
+
+#![dialect(Rust)]
+
+use crate::policy::Verdict;
+
+/// What a session can install to answer `ask`. `tool` and `args` describe the
+/// call about to run.
+pub type Approver = fn(&str, &str) -> bool;
+
+/// Whether the approver has to be consulted at all.
+///
+/// A `deny` needs nobody, and neither does an `allow`. A read or a plan under
+/// `ask` proceeds without a prompt, as in the original: asking a human to
+/// approve a file read is how an approval gate trains people to press `y`.
+/// Every other `ask` is a question.
+pub fn asks_human(verdict: Verdict, read_only: bool) -> bool
+    ensures {
+        result ≡ (elim verdict [
+            specs.Allow ↦ false
+            | specs.Deny ↦ false
+            | specs.Ask ↦ (elim read_only [ true ↦ false | false ↦ true ])
+        ])
+    }
+{
+    match verdict {
+        Verdict::Allow => false,
+        Verdict::Deny => false,
+        Verdict::Ask => !read_only,
+    }
+}
+
+/// The answer, as a yes or a no. `None` means there was nobody to ask, and
+/// nobody is not a yes.
+pub fn answer_is_yes(answer: Option<bool>) -> bool
+    ensures {
+        result ≡ (elim answer [ None ↦ false | Some said ↦ said ])
+    }
+{
+    match answer {
+        Some(said) => said,
+        None => false,
+    }
+}
+
+/// The gate. Everything a call needs to pass is decided here and nowhere else,
+/// so "denied operations do not run" is a statement about this function.
+///
+/// The four properties the security model rests on are all in this table:
+/// a `deny` is never permitted, an `ask` with nobody to ask is never permitted,
+/// an `ask` the approver said no to is never permitted, and only an explicit
+/// `allow` — or a read or plan under `ask` — gets through without an answer.
+// Plain English: This is the final yes/no table; any denial wins over an approval.
+pub fn permitted(verdict: Verdict, read_only: bool, answer: Option<bool>) -> bool
+    ensures {
+        result ≡ (elim verdict [
+            specs.Allow ↦ true
+            | specs.Deny ↦ false
+            | specs.Ask ↦ (elim read_only [
+                true ↦ true
+                | false ↦ (elim answer [ None ↦ false | Some said ↦ said ])
+            ])
+        ])
+    }
+{
+    match verdict {
+        Verdict::Allow => true,
+        Verdict::Deny => false,
+        Verdict::Ask => read_only || answer_is_yes(answer),
+    }
+}
+
+/// Ask the approver, or refuse when there is none.
+///
+/// Only the no-approver case is stated, because it is the only case that is
+/// true without knowing which function was installed. The claim is the one the
+/// fail-closed rule needs: a headless run cannot be talked into a yes.
+pub fn ask(approver: Option<Approver>, tool: &str, args: &str) -> bool
+    ensures {
+        elim approver [ None ↦ result ≡ false | Some who ↦ ⊤ ]
+    }
+{
+    match approver {
+        Some(approver) => approver(tool, args),
+        None => false,
+    }
+}
+
+pub fn installed(approver: Option<Approver>) -> bool
+    ensures {
+        result ≡ (elim approver [ None ↦ false | Some who ↦ true ])
+    }
+{
+    approver.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn yes(_tool: &str, _args: &str) -> bool {
+        true
+    }
+
+    fn no(_tool: &str, _args: &str) -> bool {
+        false
+    }
+
+    #[test]
+    fn without_an_approver_every_question_is_a_no() {
+        assert!(!installed(None));
+        assert!(!ask(None, "fs_write", "{}"));
+        assert!(!ask(None, "", ""));
+    }
+
+    #[test]
+    fn the_installed_approver_answers() {
+        assert!(installed(Some(yes)));
+        assert!(ask(Some(yes), "fs_write", "{}"));
+        assert!(!ask(Some(no), "fs_write", "{}"));
+    }
+
+    #[test]
+    fn only_a_yes_is_a_yes() {
+        assert!(!answer_is_yes(None));
+        assert!(!answer_is_yes(Some(false)));
+        assert!(answer_is_yes(Some(true)));
+    }
+
+    #[test]
+    fn a_deny_never_runs_whatever_was_answered() {
+        for read_only in [true, false] {
+            for answer in [None, Some(false), Some(true)] {
+                assert!(!permitted(Verdict::Deny, read_only, answer));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unanswered_question_never_runs() {
+        assert!(!permitted(Verdict::Ask, false, None));
+        assert!(!permitted(Verdict::Ask, false, Some(false)));
+        assert!(permitted(Verdict::Ask, false, Some(true)));
+    }
+
+    #[test]
+    fn reads_do_not_prompt_and_allows_do_not_ask() {
+        assert!(!asks_human(Verdict::Ask, true));
+        assert!(asks_human(Verdict::Ask, false));
+        assert!(!asks_human(Verdict::Allow, false));
+        assert!(!asks_human(Verdict::Deny, false));
+        assert!(permitted(Verdict::Ask, true, None));
+        assert!(permitted(Verdict::Allow, false, None));
+    }
+}

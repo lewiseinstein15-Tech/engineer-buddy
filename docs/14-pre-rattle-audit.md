@@ -5,7 +5,7 @@ Status date: 2026-12-26. This is a source-level audit of the old Buddy at tag
 at `main`/`b12e138`.
 
 The old tree is the behavioural oracle. It was not edited. The current binary
-was built by `scripts/rattle-native.sh`; its catalogue is the output of
+was built by `buddy-next/scripts/rattle-native.sh`; its catalogue is the output of
 `build/native/buddy capabilities`.
 
 Statuses:
@@ -20,7 +20,7 @@ be present while an old flag or subcommand is still missing; those are listed.
 
 ## 1. CLI commands and flags
 
-The old `--help` and dispatch in `reference/src/index.js` expose 31 command
+The old `--help` and dispatch in `buddy-js/src/index.js` expose 31 command
 families plus aliases, session flags, worktree isolation and output-format
 flags. The old parser also accepts command-specific flags; those are owned by
 the command row rather than by the main surface.
@@ -66,8 +66,17 @@ The current CLI also has `tools` and `policy`, which are **New** surfaces.
 
 ## 2. REPL and slash commands
 
-The old `SLASH_COMMANDS` array has **69** names. The current Rattle catalogue
-has **11** slash commands plus `!cmd` and `#note`. Ten old slash names overlap.
+The old `SLASH_COMMANDS` array has **69** names (68 descriptions; `/retry` has
+no description). The current Rattle catalogue has **11** slash commands plus
+`!cmd` and `#note`. Ten old slash names overlap.
+
+Where did the earlier **38** figure come from? It is the count in
+`buddy-js/docs/01-audit.md`, which predates `0.78.0`. That file labels the list
+"38 slash commands" but its own backticked list contains 41 names; the three
+aliases `/c`, `/d`, and `/s` account for the difference (41 − 3 = 38). The
+0.78.0 array is the authoritative surface, and it has 69 entries. The old list
+also omits commands added later, including `/compact`, `/model`, `/models`,
+`/rewind`, `/share`, `/theme`, `/why`, and `/voice`.
 
 | Old slash | Current | Status and gap |
 |---|---|---|
@@ -103,7 +112,7 @@ handling are all absent from the current line REPL.
 ## 3. Tools
 
 The old static tool catalogue found by scanning `name:` in
-`reference/src/tools` has **75** names; `say` is the implicit final tool. The
+`buddy-js/src/tools` has **75** names; `say` is the implicit final tool. The
 current Rattle catalogue has **14**: `fs_read`, `fs_write`, `fs_append`,
 `fs_replace`, `fs_edit`, `multi_edit`, `fs_list`, `fs_search`, `glob`, `bash`,
 `test`, `todo`, `say`, `skill`.
@@ -194,7 +203,7 @@ Notes:
 
 ## 6. TUI and presentation
 
-The old TUI is described in `reference/README.md` §The TUI. The current Rattle
+The old TUI is described in `buddy-js/README.md` §The TUI. The current Rattle
 binary renders a basic line-oriented REPL.
 
 | Feature | Current | Status |

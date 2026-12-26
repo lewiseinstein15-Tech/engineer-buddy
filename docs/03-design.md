@@ -1,12 +1,12 @@
 # Buddy Code (Rattle) — Design
 
 This document maps the Node implementation (see `01-audit.md`) onto the Rattle
-implementation in `core/src/`, records the decisions that differ, and states
+implementation in `buddy-next/rattle/core/src/`, records the decisions that differ, and states
 what is verified and what is not.
 
 ## 1. Shape
 
-One crate, one binary. `core/src/main.rt` is the crate root and declares the
+One crate, one binary. `buddy-next/rattle/core/src/main.rt` is the crate root and declares the
 modules; every module is a plain `.rt` file in the Rust dialect.
 
 | Module | LOC | Replaces (Node) | Role |
@@ -104,7 +104,7 @@ one. The planned contracts, in priority order:
 Six claims are now in the source and discharged by the prover, none from this
 table: `text::ascii_lower`, `ascii_upper`, `tool_key` and `lower_chars`,
 `policy::is_ident` and `tokens::estimate_tokens` carry `#[never_panics]`, and
-`scripts/rattle-prove.sh` proves all six. The table above
+`buddy-next/scripts/rattle-prove.sh` proves all six. The table above
 stays a plan: each row needs a functional contract in `specs/Lib.antt`, and
 nothing is claimed until `theorem` returns 0 for it. `06-verification.md` §5.1
 records what was checked, how a false claim is rejected, and the overflow the

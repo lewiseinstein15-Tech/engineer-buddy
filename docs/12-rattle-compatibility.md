@@ -55,7 +55,7 @@ value than in a global.
 | `fs::read_to_string`, `fs::write`, `fs::create_dir_all`, `fs::remove_dir_all`, `fs::remove_file`, `fs::read_dir`, `fs::metadata`, `fs::exists` | works |
 | `env::args`, `env::var`, `env::temp_dir`, `fs::current_dir`, `fs::set_current_dir` | works |
 | `io::stdin`, `BufRead::read_line`, `io::stdout().write_all`, `io::Error` | works |
-| `net::TcpStream::connect` | works (`net/tcp.rt`) |
+| `net::TcpStream::connect` | works (`buddy-next/rust/buddy-net/tcp.rt`) |
 | `collections::HashMap` with `entry().or_insert_with` | works |
 | `time::Instant`, `thread`, `sync::Mutex`, `sync::atomic::*` | works |
 | `str::split`, `split_ascii_whitespace`, `split_once`, `trim`, `starts_with`, `ends_with`, `find`, `rfind`, `parse`, `chars`, `lines`, `strip_prefix` | works |
@@ -93,7 +93,7 @@ those five are calls into proved code rather than axioms:
 | `dup2` | `linux::dup2` | two file descriptors |
 | `_exit` | `linux::exit_group` | a status, and it returns `!` |
 
-What is left is six lines in `core/src/os.rt`, and no other file declares a
+What is left is six lines in `buddy-next/rattle/core/src/os.rt`, and no other file declares a
 foreign function: `fork`, `execve`, `waitpid`, `kill`, `poll`, `signal`. None of
 the first five is among the syscalls `std::os::linux` generates, and `signal`
 cannot be wrapped at all: Rattle has no cast from a function to an integer, so

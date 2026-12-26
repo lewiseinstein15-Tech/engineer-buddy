@@ -25,9 +25,9 @@ header or environment value was sent to a model.
 Reproduce the completed local phase:
 
 ```bash
-python3 bench/step5_benchmark.py --skip-real --fake-repeats 10
+python3 compare/bench/step5_benchmark.py --skip-real --fake-repeats 10
 BUDDY_TOOL_ALLOW='fs_read,fs_write,fs_append,fs_replace,fs_edit,multi_edit,fs_list,fs_search,glob,bash,test,todo,skill' \
-  node bench/fake_task_timing.mjs 10
+  node compare/bench/fake_task_timing.mjs 10
 ```
 
 ## Startup (`--version`, 10 runs each)
@@ -77,7 +77,7 @@ With the same actionable menu, Rattle was 2.75x faster at the median, used
 15.6x less peak RSS, and consumed 2.20x fewer prompt tokens. Both sides passed
 10/10 with the same three model calls.
 
-The `BUDDY_TOOL_ALLOW` hook was added in `reference/src/terminal/repl.js` for
+The `BUDDY_TOOL_ALLOW` hook was added in `buddy-js/src/terminal/repl.js` for
 this measurement. When unset, the original exposes its normal full catalog.
 
 ## Why tokens differed by 2.76x, then 2.20x
@@ -186,7 +186,7 @@ reply is committed. Without the flag the failure still prints the model text
 The failing test was added before the fix:
 
 ```text
-scripts/rattle-test.sh --filter buddy::agent::tests::invalid_tool
+buddy-next/scripts/rattle-test.sh --filter buddy::agent::tests::invalid_tool
 ```
 
 It failed because the raw-reply file did not exist. After the fix:
@@ -206,7 +206,7 @@ New tests include:
 - `agent::tests::raw_reply_is_not_saved_without_the_debug_flag`
 
 The valid-say reproduction exits 0. A prose-only reproduction (`I could not
-finish`) exits 1 and prints that text in the failure. `tests/e2e_loop.mjs`
+finish`) exits 1 and prints that text in the failure. `compare/runner/e2e_loop.mjs`
 now checks that process-level exit directly; it passed 14/14 (16/16 with
 signals). Invalid tool arguments also exit 1.
 
@@ -225,7 +225,7 @@ signals). Invalid tool arguments also exit 1.
    (sessions, LSP, MCP, browser, containers, cloud, database, notebooks,
    vision, voice, git/gh, subagents, terminal UI and the toolchain tools).
 5. Rattle remains unproved at the executable boundary because it calls six
-   foreign declarations in `core/src/os.rt`. The module theorems are separate;
+   foreign declarations in `buddy-next/rattle/core/src/os.rt`. The module theorems are separate;
    no new formal-verification claim is made for this parser change.
 6. Fake timings exclude network and model latency; they isolate process and
    loop overhead. Startup is `--version`, not full session readiness.
@@ -241,12 +241,12 @@ signals). Invalid tool arguments also exit 1.
 
 ## Artifacts
 
-- `bench/step5_benchmark.py` — shared HTTPS bridge and benchmark harness.
-- `bench/step5-results-unfiltered.json` — original 52-tool vs Rattle fake data.
-- `bench/step5-results-filtered.json` — equal-menu fake data.
-- `bench/fake-task-results-unfiltered.json` — prompt bytes for the full catalog.
-- `bench/fake-task-results-filtered.json` — prompt bytes for the equal menu.
-- `bench/step5-real-partial.txt` — real-run log and quota failures.
-- `bench/step5-protocol-test-before.txt` — the failing test run before the fix.
-- `core/src/agent.rt`, `core/src/protocol.rt` — capture and rejection changes.
-- `reference/src/terminal/repl.js` — benchmark-only tool allowlist hook.
+- `compare/bench/step5_benchmark.py` — shared HTTPS bridge and benchmark harness.
+- `compare/bench/step5-results-unfiltered.json` — original 52-tool vs Rattle fake data.
+- `compare/bench/step5-results-filtered.json` — equal-menu fake data.
+- `compare/bench/fake-task-results-unfiltered.json` — prompt bytes for the full catalog.
+- `compare/bench/fake-task-results-filtered.json` — prompt bytes for the equal menu.
+- `compare/bench/step5-real-partial.txt` — real-run log and quota failures.
+- `compare/bench/step5-protocol-test-before.txt` — the failing test run before the fix.
+- `buddy-next/rattle/core/src/agent.rt`, `buddy-next/rattle/core/src/protocol.rt` — capture and rejection changes.
+- `buddy-js/src/terminal/repl.js` — benchmark-only tool allowlist hook.

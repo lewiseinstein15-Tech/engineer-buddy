@@ -51,9 +51,9 @@ Two paths, and only the first one works today.
 `build/native/buddy`):**
 
 ```bash
-scripts/rattle-native.sh              # -> build/native/buddy
-scripts/rattle-native.sh --clean      # rebuild the seven library objects too
-scripts/rattle-native.sh --libs-only  # stop after the libraries
+buddy-next/scripts/rattle-native.sh              # -> build/native/buddy
+buddy-next/scripts/rattle-native.sh --clean      # rebuild the seven library objects too
+buddy-next/scripts/rattle-native.sh --libs-only  # stop after the libraries
 ```
 
 Seven minutes cold, eighteen seconds warm. `11-native-build.md` §3 explains why
@@ -108,12 +108,12 @@ A minimal config that talks to a local Ollama:
 
 ```bash
 ./build.sh --test                                  # the crate's tests
-node bench/bench_original.mjs 2000                 # the Node implementation
+node compare/bench/bench_original.mjs 2000                 # the Node implementation
 build/buddy bench 2000                             # the Rattle implementation
-node bench/compare.mjs                             # both, and the report
+node compare/bench/compare.mjs                             # both, and the report
 ```
 
-`bench/compare.mjs` writes `docs/08-benchmarks.md` from measurements it takes
+`compare/bench/compare.mjs` writes `docs/08-benchmarks.md` from measurements it takes
 itself; it refuses to invent a number it did not measure.
 
 ## 5. Host-Rust type check (development aid)
@@ -124,8 +124,8 @@ while the Rattle bootstrap is still running. It proves nothing about the Rattle
 compiler, and it is not a substitute for `./build.sh`:
 
 ```bash
-scripts/rustc-check.sh          # cargo check --tests over a mirror of src/
-scripts/rustc-check.sh --test   # cargo test, for a fast logic check
+buddy-next/scripts/rustc-check.sh          # cargo check --tests over a mirror of src/
+buddy-next/scripts/rustc-check.sh --test   # cargo test, for a fast logic check
 ```
 
 The mirror strips `#![dialect(Rust)]` and nothing else. Any difference between

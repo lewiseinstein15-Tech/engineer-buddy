@@ -1,0 +1,427 @@
+// repl.rt — the interactive surface.
+// Plain English: This file is the interactive command loop, including slash commands and approval prompts.
+//
+// The REPL owns the conversation, the slash commands and the approval gate.
+// Slash commands are pure formatting over state; the agent itself is called
+// through `agent::run`, so the interactive and headless paths share one loop.
+
+#![dialect(Rust)]
+
+use crate::agent::{self, AgentConfig, RunResult};
+use crate::brain::Router;
+use crate::config::Config;
+use crate::json::Json;
+use crate::plan::{Plan, Status};
+use crate::shell::ShellConfig;
+use crate::tools::{Dispatcher, Observation};
+use std::io::Write;
+
+pub const VERSION: &str = "0.5.0";
+
+const BOLD: &str = "\u{001b}[1m";
+const DIM: &str = "\u{001b}[2m";
+const RED: &str = "\u{001b}[31m";
+const GREEN: &str = "\u{001b}[32m";
+const YELLOW: &str = "\u{001b}[33m";
+const CYAN: &str = "\u{001b}[36m";
+const RESET: &str = "\u{001b}[0m";
+
+pub fn banner() -> String {
+    let mut out = String::new();
+    out.push_str(BOLD);
+    out.push_str("Buddy Code (Rattle)");
+    out.push_str(RESET);
+    out.push_str(" v");
+    out.push_str(VERSION);
+    out.push_str(" — keyless brain; executable unproved\n");
+    out.push_str(DIM);
+    out.push_str("type a task, /help for commands, Ctrl+D to quit");
+    out.push_str(RESET);
+    out.push('\n');
+    out
+}
+
+pub fn prompt() -> String {
+    let mut out = String::new();
+    out.push_str(CYAN);
+    out.push_str("buddy>");
+    out.push_str(RESET);
+    out.push(' ');
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Slash {
+    Help,
+    Version,
+    Tools,
+    Todo,
+    Cost,
+    Diff,
+    Gateways,
+    Plan,
+    Memory,
+    Clear,
+    Quit,
+    Unknown(String),
+}
+
+pub fn parse_slash(input: &str) -> Option<Slash> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let name = crate::text::ascii_lower(trimmed[1..].split_ascii_whitespace().next().unwrap_or(""));
+    Some(match name.as_str() {
+        "help" | "h" | "?" => Slash::Help,
+        "version" => Slash::Version,
+        "tools" => Slash::Tools,
+        "todo" | "plans" => Slash::Todo,
+        "cost" => Slash::Cost,
+        "diff" => Slash::Diff,
+        "gateways" | "providers" => Slash::Gateways,
+        "plan" => Slash::Plan,
+        "memory" | "notes" => Slash::Memory,
+        "clear" | "new" => Slash::Clear,
+        "quit" | "exit" | "q" => Slash::Quit,
+        other => Slash::Unknown(other.to_string()),
+    })
+}
+
+/// Every slash command the REPL answers, as `(command, description)`. The
+/// help text and `buddy capabilities` both read this table, so a command added
+/// in one place appears in both.
+pub fn slash_catalog() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("/help", "this list"),
+        ("/version", "print the version"),
+        ("/tools", "the tool catalog"),
+        ("/todo", "the current plan"),
+        ("/plan <title>", "replace the plan with a single item"),
+        ("/cost", "token usage for this session"),
+        ("/diff", "uncommitted changes (git diff)"),
+        ("/gateways", "configured model gateways"),
+        ("/clear", "forget the conversation"),
+        ("/quit", "leave"),
+        ("!cmd", "run your own shell command"),
+        ("#note", "append a note to project memory (MEMORY.md)"),
+        ("/memory", "show project memory"),
+    ]
+}
+
+pub fn help_text() -> String {
+    let rows = slash_catalog();
+    let mut out = String::new();
+    out.push_str(BOLD);
+    out.push_str("Commands");
+    out.push_str(RESET);
+    out.push('\n');
+    for (command, description) in rows {
+        out.push_str(&format!("  {:<18} {}\n", command, description));
+    }
+    out
+}
+
+/// Render the result of one agent run for the terminal.
+pub fn render_result(result: &RunResult) -> String {
+    let mut out = String::new();
+    for step in &result.steps {
+        let status = if step.error.is_some() { RED.to_string() + "fail" + RESET } else { GREEN.to_string() + "ok" + RESET };
+        out.push_str(&format!(
+            "  {}step {}{} {}{}{} {} {}({} ms, {}){}\n",
+            DIM, step.index, RESET, BOLD, step.tool, RESET, status, DIM, step.latency_ms, step.gateway, RESET
+        ));
+        if let Some(observation) = &step.observation {
+            let lines = if step.tool == "test" { 20 } else { 3 };
+            out.push_str(&format!("    {}{}{}\n", DIM, first_lines(observation, lines), RESET));
+        }
+    }
+    match &result.result {
+        Some(payload) => {
+            out.push_str(&format!("\n{}result{}\n{}\n", BOLD, RESET, render_json(payload)));
+        }
+        None => {
+            out.push_str(&format!("\n{}no result{}\n", YELLOW, RESET));
+        }
+    }
+    if let Some(failure) = &result.failure {
+        out.push_str(&format!("{}{}{}\n", RED, failure, RESET));
+    }
+    out.push_str(&format!("{}{}{}\n", DIM, result.ledger.summary(), RESET));
+    out
+}
+
+fn render_json(value: &Json) -> String {
+    match value {
+        Json::Str(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn first_lines(text: &str, count: usize) -> String {
+    text.split('\n').take(count).collect::<Vec<&str>>().join("\n")
+}
+
+/// Read one line from stdin. Returns `None` at end of input.
+pub fn read_line() -> Option<String> {
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) => None,
+        Ok(_) => Some(line.trim_end_matches('\n').trim_end_matches('\r').to_string()),
+        Err(_) => None,
+    }
+}
+
+pub struct Session<'a> {
+    pub config: Config,
+    pub router: Router,
+    pub dispatcher: Dispatcher<'a>,
+    pub plan: Plan,
+    pub memory: Vec<String>,
+    pub last_result: Option<RunResult>,
+    pub should_quit: bool,
+    pub agent_config: AgentConfig,
+    /// The harness text every task in this session carries.
+    pub context: String,
+}
+
+/// Ask on the terminal before a tool the policy flagged `ask` runs.
+///
+/// Default is no: a stray Enter must never write a file. EOF also reads as no,
+/// which keeps a piped session as strict as a headless one.
+pub fn prompt_approver(tool: &str, args: &str) -> bool {
+    use std::io::{BufRead, Write};
+    let mut shown = args.to_string();
+    if shown.chars().count() > 400 {
+        shown = format!("{}…", shown.chars().take(400).collect::<String>());
+    }
+    print!("\n  ⚠ {} wants to run with {}\n  approve? [y/N] ", tool, shown);
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    match std::io::stdin().lock().read_line(&mut line) {
+        Ok(0) => false,
+        Ok(_) => matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+        Err(_) => false,
+    }
+}
+
+impl<'a> Session<'a> {
+    pub fn new(config: Config, router: Router, dispatcher: Dispatcher<'a>, agent_config: AgentConfig) -> Session<'a> {
+        let harness = crate::harness::load(&dispatcher.root);
+        let mut context = crate::harness::assemble("", &harness);
+        let map = crate::repomap::build(&dispatcher.root, crate::repomap::DEFAULT_MAX_CHARS);
+        if !map.is_empty() {
+            context = format!("{}\n\n{}", map, context);
+        }
+        Session {
+            context,
+            config,
+            router,
+            dispatcher,
+            plan: Plan::default(),
+            memory: Vec::new(),
+            last_result: None,
+            should_quit: false,
+            agent_config,
+        }
+    }
+
+    /// Handle one input line. Returns the text to print, if any.
+    pub fn handle(&mut self, input: &str) -> Option<String> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(slash) = parse_slash(trimmed) {
+            return self.handle_slash(slash, trimmed);
+        }
+        if let Some(command) = trimmed.strip_prefix('!') {
+            let observation = crate::spawn::run(command, &ShellConfig::default());
+            return Some(observation.text);
+        }
+        if let Some(note) = trimmed.strip_prefix('#') {
+            let text = note.trim().to_string();
+            self.memory.push(text.clone());
+            return Some(match crate::harness::append_note(&self.dispatcher.root, &text) {
+                Ok(()) => format!("{}noted in {}/{}{}", DIM, crate::harness::HARNESS_DIR, "/MEMORY.md", RESET),
+                Err(error) => format!("{}noted for this session only ({}){}", DIM, error, RESET),
+            });
+        }
+        self.run_task(trimmed);
+        Some(render_result(self.last_result.as_ref().unwrap()))
+    }
+
+    fn handle_slash(&mut self, slash: Slash, raw: &str) -> Option<String> {
+        match slash {
+            Slash::Help => Some(help_text()),
+            Slash::Version => Some(format!("buddy (rattle) v{}", VERSION)),
+            Slash::Tools => {
+                let mut out = String::new();
+                for spec in crate::tools::catalog() {
+                    out.push_str(&format!("  {:<12} {}\n", spec.name, spec.description));
+                }
+                Some(out)
+            }
+            Slash::Todo => Some(self.plan.summary()),
+            Slash::Memory => {
+                let path = std::path::Path::new(&self.dispatcher.root)
+                    .join(crate::harness::HARNESS_DIR)
+                    .join("MEMORY.md");
+                match std::fs::read_to_string(&path) {
+                    Ok(raw) => {
+                        let mut shown = raw;
+                        if shown.chars().count() > 1200 {
+                            shown = format!("{}…", shown.chars().take(1200).collect::<String>());
+                        }
+                        Some(format!("{}project memory{}: {}\n{}", BOLD, RESET, path.display(), shown))
+                    }
+                    Err(_) => Some(format!("{}no {} yet — #note writes one{}", DIM, path.display(), RESET)),
+                }
+            }
+            Slash::Plan => {
+                let title = raw[1..].splitn(2, ' ').nth(1).unwrap_or("").trim().to_string();
+                if title.is_empty() {
+                    return Some("usage: /plan <title>".to_string());
+                }
+                self.plan = Plan::new(vec![crate::plan::Item {
+                    id: "1".to_string(),
+                    title,
+                    status: Status::Pending,
+                    deps: Vec::new(),
+                }]);
+                Some(self.plan.summary())
+            }
+            Slash::Cost => match &self.last_result {
+                Some(result) => Some(result.ledger.summary()),
+                None => Some("no calls yet".to_string()),
+            },
+            Slash::Diff => {
+                let observation = crate::spawn::run("git diff --stat", &ShellConfig::default());
+                Some(observation.text)
+            }
+            Slash::Gateways => {
+                let mut out = String::new();
+                for name in self.router.gateway_names() {
+                    out.push_str(&format!("  {}\n", name));
+                }
+                Some(out)
+            }
+            Slash::Clear => {
+                self.last_result = None;
+                Some(format!("{}conversation cleared{}", DIM, RESET))
+            }
+            Slash::Quit => {
+                self.should_quit = true;
+                None
+            }
+            Slash::Unknown(name) => Some(format!("unknown command /{} — try /help", name)),
+        }
+    }
+
+    fn run_task(&mut self, task: &str) {
+        crate::signals::clear();
+        let mut system = self.context.clone();
+        if !self.memory.is_empty() {
+            system.push_str("\n\n## Session notes\n");
+            system.push_str(&self.memory.join("\n"));
+        }
+        let result = agent::run(&mut self.router, &self.dispatcher, &system, task, &self.agent_config);
+        self.last_result = Some(result);
+    }
+}
+
+/// The interactive loop. Returns a process exit code.
+// Plain English: This reads a line, handles commands, and runs tasks until the user quits.
+pub fn repl(session: &mut Session) -> i32 {
+    println!("{}", banner());
+    loop {
+        print!("{}", prompt());
+        let _ = std::io::stdout().flush();
+        let line = match read_line() {
+            Some(line) => line,
+            None => {
+                println!();
+                break;
+            }
+        };
+        if let Some(output) = session.handle(&line) {
+            println!("{}", output);
+        }
+        if session.should_quit {
+            break;
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::StepRecord;
+
+    #[test]
+    fn parses_slash_commands() {
+        assert_eq!(parse_slash("/help"), Some(Slash::Help));
+        assert_eq!(parse_slash("  /quit  "), Some(Slash::Quit));
+        assert_eq!(parse_slash("/nope"), Some(Slash::Unknown("nope".to_string())));
+        assert_eq!(parse_slash("not a command"), None);
+        assert_eq!(parse_slash("/"), Some(Slash::Unknown("".to_string())));
+    }
+
+    #[test]
+    fn the_catalog_and_the_help_agree() {
+        let catalog = slash_catalog();
+        assert_eq!(catalog.len(), 13);
+        assert_eq!(catalog[0].0, "/help");
+        let text = help_text();
+        for (command, _) in catalog {
+            assert!(text.contains(command), "help omits {}", command);
+        }
+    }
+
+    #[test]
+    fn help_lists_the_commands() {
+        let text = help_text();
+        assert!(text.contains("/todo"));
+        assert!(text.contains("!cmd"));
+    }
+
+    #[test]
+    fn renders_a_result() {
+        let result = RunResult {
+            finished: true,
+            result: Some(Json::Str("all done".to_string())),
+            steps: vec![StepRecord {
+                index: 1,
+                tool: "finish".to_string(),
+                args: Json::Null,
+                observation: None,
+                error: None,
+                model: "m".to_string(),
+                gateway: "g".to_string(),
+                latency_ms: 5,
+                repaired: false,
+                forced: false,
+            }],
+            ledger: crate::tokens::Ledger::new(),
+            failure: None,
+        };
+        let text = render_result(&result);
+        assert!(text.contains("all done"));
+        assert!(text.contains("step 1"));
+    }
+
+    #[test]
+    fn render_handles_missing_result() {
+        let result = RunResult {
+            finished: false,
+            result: None,
+            steps: Vec::new(),
+            ledger: crate::tokens::Ledger::new(),
+            failure: Some("boom".to_string()),
+        };
+        let text = render_result(&result);
+        assert!(text.contains("no result"));
+        assert!(text.contains("boom"));
+    }
+}

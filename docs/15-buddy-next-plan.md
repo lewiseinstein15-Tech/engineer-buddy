@@ -1,12 +1,12 @@
 # Buddy-next TUI and parity plan
 
-Status: **awaiting owner approval before any folder move or implementation.**
-This document is the answer to work-order steps 1 and 2. No source was moved or
-rewritten in this step.
+Status: **M2 layout move completed. M3 has not started.**
+The owner approved points 1-6 and M2 was applied. This document is the answer
+to work-order steps 1 and 2; its remaining milestones are not yet implemented.
 
 Baseline: branch `tui-improvements`, updated from `main` at `b12e138`. The
-approved design is `Buddy TUI design.pdf` in the repository root; the audit is
-in `docs/14-pre-rattle-audit.md`.
+approved design is `docs/design/Buddy TUI design.pdf`; the audit is in
+`docs/14-pre-rattle-audit.md`.
 
 ## 1. Fixed decisions
 
@@ -69,8 +69,7 @@ docs/                           product docs, screenshots, audit, plan
 | new | `buddy-next/rust/buddy-tui/`, `buddy-tools/`, `buddy-host/` | New Rust code |
 | new | `compare/tasks/`, `compare/results/` | Real-task and result data |
 
-`Buddy TUI design.pdf` is referenced from this plan and will move to
-`docs/design/` in the same approved layout step. It is not moved now.
+`Buddy TUI design.pdf` is now at `docs/design/Buddy TUI design.pdf`.
 
 ## 3. The Rust--Rattle link
 
@@ -232,8 +231,18 @@ Non-negotiable rules:
 
 - A tool executes only after the full model reply arrives and Rattle has
   validated the structured request.
+- The host runs only the exact request Rattle approved, matched by request id.
+  It runs that request once; duplicate ids, unknown ids and replayed requests
+  are refused. There is no implicit retry of a mutating tool.
 - Rattle's policy is the authority for `allow`/`ask`/`deny`; Rust may be
   stricter for host safety but cannot upgrade a denial.
+- The Rust tool host checks every path and every symlink target. A path that
+  resolves outside the project root is refused, including a symlink that points
+  out of the workspace. The check happens at execution time, not only when the
+  request is parsed.
+- If the Rattle child stops, crashes or closes its pipe, the host runs nothing
+  further, shows a clear error, saves the draft, and restores the terminal
+  (raw mode, cursor and screen state). No tool request from that turn survives.
 - Risky commands (delete, overwrite, force push) require explicit `y`.
 - Model and tool text is stripped of terminal control sequences before display
   or storage.
@@ -267,7 +276,7 @@ approval.
 - Plan and Rust--Rattle link here.
 - **Stop for owner approval.**
 
-### M2 - layout move, no behaviour change
+### M2 - layout move, no behaviour change (done)
 
 - Apply the move map with `git mv`.
 - Update CI paths, build scripts, README and docs.
@@ -338,8 +347,11 @@ reason and owner decision.
 - **TUI:** raw-terminal key tests, resize, narrow, NO_COLOR, no truecolor,
   scroll position, control-code injection.
 - **Safety:** denied tool never executes; partial reply never becomes a tool
-  call; risky Enter is ignored; undo does not touch user edits.
-- **Proofs:** run `scripts/rattle-prove.sh --full`; report module and executable
+  call; risky Enter is ignored; undo does not touch user edits. The host refuses
+  duplicate, unknown and replayed request ids; a symlink escape is refused at
+  execution time; and a killed Rattle child leaves raw mode, the cursor, the
+  screen and the draft restored with no tool executed.
+- **Proofs:** run `buddy-next/scripts/rattle-prove.sh --full`; report module and executable
   verdicts separately.
 - **Comparison:** identical hardware, model, prompts and task set; measure
   startup, clean/incremental compile, runtime, idle/peak RSS, CPU, tool latency,
@@ -363,4 +375,4 @@ reason and owner decision.
    an executable verdict reachable; it will not be claimed until the prover
    produces it.
 
-**Waiting for owner approval before M2.**
+**M2 is complete. Stop for review before M3.**

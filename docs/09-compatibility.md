@@ -55,7 +55,7 @@ read from `engineer-buddy --help` and from `src/index.js`.
 Configuration replaces the flags that matter for a headless run: `BUDDY_CONFIG`,
 `BUDDY_MODEL` and `BUDDY_MAX_STEPS` are read from the environment.
 
-`tests/cli-surface.mjs` checks this table mechanically: it reads the command
+`compare/runner/cli-surface.mjs` checks this table mechanically: it reads the command
 list from the original's own `--help`, runs every command this port claims to
 implement, and fails if one of them is missing or exits non-zero.
 
@@ -64,7 +64,7 @@ implement, and fails if one of them is missing or exits non-zero.
 | Surface | Original | Rattle | Status |
 |---|---|---|---|
 | Task entry | free text | free text | Ported |
-| `/help /version /tools /todo /plan /cost /diff /gateways /clear /quit` | yes (38 commands) | yes (12 commands) | Partial |
+| `/help /version /tools /todo /plan /cost /diff /gateways /clear /quit` | yes (69 slash commands; the old audit counted 38 after excluding aliases) | yes (12 commands) | Partial |
 | `!cmd` | user shell | user shell, allowlisted | Ported |
 | `#note` | project memory | appends to `.buddy/harness/MEMORY.md` | Ported |
 | Step view | rich renderer | per-step line with tool, status, latency, gateway | Partial |
@@ -105,7 +105,7 @@ implement, and fails if one of them is missing or exits non-zero.
 | Attempt telemetry | yes | `attempts` on the router | Ported |
 | SSE streaming | `sse.js` | `sse_data_events` parser only, no streaming loop | Partial |
 | Gateways | kilo, llm7, pollinations, duckai, ollama | kilo, llm7, pollinations, ollama (config-driven) | Partial — duckai's SSE path needs the streaming loop |
-| HTTPS | yes | yes, through loopback `buddy-net`; direct `https://` in `http.rt` is still refused | Ported via bridge — `net/` owns TLS; core sends HTTP to `net.proxyUrl` |
+| HTTPS | yes | yes, through loopback `buddy-net`; direct `https://` in `http.rt` is still refused | Ported via bridge — `buddy-next/rust/buddy-net/` owns TLS; core sends HTTP to `net.proxyUrl` |
 | Routing memory, second provider layer | yes | — | Not ported |
 
 ## 5. Tools
@@ -162,7 +162,7 @@ of the three.
 
 Measured effect on a one-file workspace: the map adds ~120 bytes; on the
 original's own tree the port's first-turn prompt is 5.5 kB against the
-original's 15.5 kB (`tests/e2e_loop.mjs` prints both).
+original's 15.5 kB (`compare/runner/e2e_loop.mjs` prints both).
 
 ## 5a. Harness, skills and memory
 
@@ -182,7 +182,7 @@ with the same defaults, the same size caps and the same section order:
 | Skill invocation | `skill` tool, `/name` in the REPL | `skill` tool | Partial — no REPL slash form |
 | Output styles, `/learn`, lesson recency | present | — | Not ported |
 
-`tests/cli-surface.mjs` checks the prompt assembly indirectly (the port's
+`compare/runner/cli-surface.mjs` checks the prompt assembly indirectly (the port's
 one-shot run carries the harness sections); `harness.rt`'s seven unit tests
 check the rest.
 

@@ -1,0 +1,505 @@
+// brain.rt — model gateways and the failover router.
+// Plain English: This file sends one model request at a time and fails over to the next gateway when one cannot answer.
+//
+// The brain never fails: it walks an ordered chain of gateways, parks a
+// rate-limited one for its Retry-After, opens a breaker after repeated
+// failures, and makes round trips until the budget is spent. Every attempt is
+// recorded so /cost can say which brain answered.
+
+#![dialect(Rust)]
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::config::{Config, GatewayConfig};
+use crate::http::{Client, HttpError};
+use crate::json::{self, Json};
+use crate::tokens::{extract_usage, Usage};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub role: String,
+    pub content: String,
+}
+
+impl Message {
+    pub fn system(content: &str) -> Message {
+        Message { role: "system".to_string(), content: content.to_string() }
+    }
+
+    pub fn user(content: &str) -> Message {
+        Message { role: "user".to_string(), content: content.to_string() }
+    }
+
+    pub fn assistant(content: &str) -> Message {
+        Message { role: "assistant".to_string(), content: content.to_string() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatReply {
+    pub text: String,
+    pub model: String,
+    pub gateway: String,
+    pub latency_ms: u64,
+    pub usage: Option<Usage>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum GwError {
+    /// The gateway could not be reached at all.
+    Network(String),
+    /// The gateway asked us to come back later.
+    RateLimited { retry_after_ms: u64 },
+    /// The gateway answered with an error status.
+    Status { status: u16, message: String },
+    /// The answer arrived but carried no text.
+    Empty,
+}
+
+impl GwError {
+    pub fn message(&self) -> String {
+        match self {
+            GwError::Network(m) => format!("network: {}", m),
+            GwError::RateLimited { retry_after_ms } => format!("rate limited (retry in {}ms)", retry_after_ms),
+            GwError::Status { status, message } => format!("status {}: {}", status, message),
+            GwError::Empty => "empty reply".to_string(),
+        }
+    }
+
+    pub fn is_transient(&self) -> bool {
+        match self {
+            GwError::Network(_) => true,
+            GwError::RateLimited { .. } => true,
+            GwError::Status { status, .. } => *status >= 500,
+            GwError::Empty => true,
+        }
+    }
+}
+
+pub trait Gateway {
+    fn name(&self) -> &str;
+    fn model(&self) -> String;
+    fn chat(&self, messages: &[Message], max_tokens: usize) -> Result<ChatReply, GwError>;
+}
+
+// ── OpenAI-compatible gateway ────────────────────────────────────────────────
+
+pub struct OpenAiGateway {
+    config: GatewayConfig,
+    client: Client,
+}
+
+impl OpenAiGateway {
+    pub fn new(config: GatewayConfig, timeout_ms: u64, proxy: Option<String>) -> OpenAiGateway {
+        let client = match proxy {
+            Some(address) => Client::with_proxy(timeout_ms, &address),
+            None => Client::new(timeout_ms),
+        };
+        OpenAiGateway { config, client }
+    }
+
+    fn endpoint(&self) -> String {
+        let base = self.config.base_url.trim_end_matches('/').to_string();
+        if base.ends_with("/chat/completions") {
+            base
+        } else {
+            format!("{}/chat/completions", base)
+        }
+    }
+
+    fn body(&self, model: &str, messages: &[Message], max_tokens: usize) -> String {
+        let list: Vec<Json> = messages
+            .iter()
+            .map(|m| {
+                json::object(vec![
+                    ("role", Json::Str(m.role.clone())),
+                    ("content", Json::Str(m.content.clone())),
+                ])
+            })
+            .collect();
+        json::object(vec![
+            ("model", Json::Str(model.to_string())),
+            ("messages", Json::Arr(list)),
+            ("max_tokens", Json::Num(max_tokens as f64)),
+            ("temperature", Json::Num(0.2)),
+            ("stream", Json::Bool(false)),
+        ])
+        .to_string()
+    }
+
+    fn headers(&self) -> Vec<(String, String)> {
+        let mut headers = Vec::new();
+        if let Some(key) = &self.config.api_key {
+            headers.push(("Authorization".to_string(), format!("Bearer {}", key)));
+        }
+        headers
+    }
+}
+
+impl Gateway for OpenAiGateway {
+    fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    fn model(&self) -> String {
+        self.config.first_model()
+    }
+
+    fn chat(&self, messages: &[Message], max_tokens: usize) -> Result<ChatReply, GwError> {
+        let started = now_ms();
+        let mut last_error = GwError::Empty;
+        let models = if self.config.models.is_empty() {
+            vec![self.model()]
+        } else {
+            self.config.models.clone()
+        };
+        for model in models {
+            let body = self.body(&model, messages, max_tokens);
+            let response = match self.client.post_json(&self.endpoint(), &self.headers(), &body) {
+                Ok(response) => response,
+                Err(HttpError::Io(message)) => {
+                    last_error = GwError::Network(message);
+                    continue;
+                }
+                Err(error) => {
+                    last_error = GwError::Network(error.message());
+                    continue;
+                }
+            };
+
+            let text = response.body_text();
+            let parsed = match json::parse(&text) {
+                Ok(value) => value,
+                Err(error) => {
+                    last_error = GwError::Status {
+                        status: response.status,
+                        message: format!(
+                            "response body is not JSON (parse error at byte {}: {})",
+                            error.offset, error.message
+                        ),
+                    };
+                    continue;
+                }
+            };
+
+            if response.status == 429 || response.status == 402 {
+                let retry = response
+                    .header("retry-after")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(|seconds| seconds * 1000)
+                    .unwrap_or(60_000);
+                return Err(GwError::RateLimited { retry_after_ms: retry });
+            }
+            if response.status >= 400 {
+                last_error = GwError::Status { status: response.status, message: error_text(&parsed) };
+                continue;
+            }
+
+            let choice = parsed.get("choices").and_then(|v| v.as_array()).and_then(|items| items.first());
+            let content = choice
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| parsed.get("message").and_then(|m| m.get("content")).and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .or_else(|| parsed.get("response").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .unwrap_or_default();
+            if content.trim().is_empty() {
+                last_error = GwError::Empty;
+                continue;
+            }
+            let truncated = choice
+                .and_then(|c| c.get("finish_reason"))
+                .and_then(|v| v.as_str())
+                .map(|reason| reason == "length")
+                .unwrap_or(false);
+            return Ok(ChatReply {
+                text: content,
+                model: model.clone(),
+                gateway: self.config.name.clone(),
+                latency_ms: now_ms().saturating_sub(started),
+                usage: extract_usage(&parsed),
+                truncated,
+            });
+        }
+        Err(last_error)
+    }
+}
+
+fn error_text(body: &Json) -> String {
+    if let Some(message) = body
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|v| v.as_str())
+    {
+        return message.to_string();
+    }
+    body.to_string().chars().take(200).collect()
+}
+
+pub fn now_ms() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_millis() as u64,
+        Err(_) => 0,
+    }
+}
+
+// ── Router ───────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+struct BreakerState {
+    consecutive_failures: usize,
+    open_until_ms: u64,
+    parked_until_ms: u64,
+}
+
+impl BreakerState {
+    fn new() -> BreakerState {
+        BreakerState { consecutive_failures: 0, open_until_ms: 0, parked_until_ms: 0 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attempt {
+    pub gateway: String,
+    pub model: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
+
+pub struct Router {
+    gateways: Vec<Box<dyn Gateway>>,
+    order: Vec<String>,
+    state: Vec<BreakerState>,
+    failure_threshold: usize,
+    cooldown_ms: u64,
+    max_round_trips: usize,
+    pub attempts: Vec<Attempt>,
+}
+
+impl Router {
+    pub fn new(gateways: Vec<Box<dyn Gateway>>, order: Vec<String>, failure_threshold: usize, cooldown_ms: u64) -> Router {
+        let count = gateways.len();
+        let order = if order.is_empty() {
+            gateways.iter().map(|g| g.name().to_string()).collect()
+        } else {
+            order
+        };
+        Router {
+            gateways,
+            order,
+            state: (0..count).map(|_| BreakerState::new()).collect(),
+            failure_threshold: failure_threshold.max(1),
+            cooldown_ms,
+            max_round_trips: 2,
+            attempts: Vec::new(),
+        }
+    }
+
+    pub fn from_config(config: &Config) -> Router {
+        let mut gateways: Vec<Box<dyn Gateway>> = Vec::new();
+        for name in config.active_order() {
+            if let Some(gateway_config) = config.gateway(&name) {
+                gateways.push(Box::new(OpenAiGateway::new(gateway_config.clone(), config.timeouts.chat_ms, config.net_proxy.clone())));
+            }
+        }
+        Router::new(
+            gateways,
+            config.active_order(),
+            config.failure_threshold,
+            config.cooldown_ms,
+        )
+    }
+
+    pub fn gateway_names(&self) -> Vec<String> {
+        self.gateways.iter().map(|g| g.name().to_string()).collect()
+    }
+
+    fn index_of(&self, name: &str) -> Option<usize> {
+        self.gateways.iter().position(|g| g.name() == name)
+    }
+
+    /// Ask the chain. Returns the first usable reply, or the last error.
+// Plain English: This tries gateways in order and returns the first usable answer.
+    pub fn chat(&mut self, messages: &[Message], max_tokens: usize) -> Result<ChatReply, GwError> {
+        let mut last_error = GwError::Empty;
+        for _round in 0..self.max_round_trips {
+            let now = now_ms();
+            let mut tried_any = false;
+            for name in self.order.clone() {
+                let index = match self.index_of(&name) {
+                    Some(i) => i,
+                    None => continue,
+                };
+                if self.state[index].open_until_ms > now || self.state[index].parked_until_ms > now {
+                    continue;
+                }
+                tried_any = true;
+                let result = self.gateways[index].chat(messages, max_tokens);
+                match result {
+                    Ok(reply) => {
+                        self.state[index].consecutive_failures = 0;
+                        self.attempts.push(Attempt {
+                            gateway: reply.gateway.clone(),
+                            model: reply.model.clone(),
+                            ok: true,
+                            latency_ms: reply.latency_ms,
+                            error: None,
+                        });
+                        return Ok(reply);
+                    }
+                    Err(error) => {
+                        match &error {
+                            GwError::RateLimited { retry_after_ms } => {
+                                self.state[index].parked_until_ms = now_ms() + *retry_after_ms;
+                            }
+                            _ => {
+                                self.state[index].consecutive_failures += 1;
+                                if self.state[index].consecutive_failures >= self.failure_threshold {
+                                    self.state[index].open_until_ms = now_ms() + self.cooldown_ms;
+                                    self.state[index].consecutive_failures = 0;
+                                }
+                            }
+                        }
+                        self.attempts.push(Attempt {
+                            gateway: name.clone(),
+                            model: self.gateways[index].model(),
+                            ok: false,
+                            latency_ms: 0,
+                            error: Some(error.message()),
+                        });
+                        last_error = error;
+                    }
+                }
+            }
+            if !tried_any {
+                break; // every gateway is open or parked; a round trip changes nothing
+            }
+        }
+        Err(last_error)
+    }
+
+    pub fn last_attempts(&self, count: usize) -> &[Attempt] {
+        let start = self.attempts.len().saturating_sub(count);
+        &self.attempts[start..]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixed {
+        name: String,
+        reply: Result<String, GwError>,
+    }
+
+    impl Gateway for Fixed {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn model(&self) -> String {
+            "fixed".to_string()
+        }
+        fn chat(&self, _messages: &[Message], _max_tokens: usize) -> Result<ChatReply, GwError> {
+            match &self.reply {
+                Ok(text) => Ok(ChatReply {
+                    text: text.clone(),
+                    model: "fixed".to_string(),
+                    gateway: self.name.clone(),
+                    latency_ms: 1,
+                    usage: None,
+                    truncated: false,
+                }),
+                Err(error) => Err(error.clone()),
+            }
+        }
+    }
+
+    fn gateway(name: &str, reply: Result<&str, GwError>) -> Box<dyn Gateway> {
+        Box::new(Fixed { name: name.to_string(), reply: reply.map(|s| s.to_string()) })
+    }
+
+    #[test]
+    fn first_healthy_gateway_answers() {
+        let mut router = Router::new(
+            vec![gateway("a", Err(GwError::Network("down".into()))), gateway("b", Ok("hello"))],
+            vec!["a".to_string(), "b".to_string()],
+            2,
+            1000,
+        );
+        let reply = router.chat(&[Message::user("hi")], 100).unwrap();
+        assert_eq!(reply.gateway, "b");
+        assert_eq!(reply.text, "hello");
+        assert_eq!(router.attempts.len(), 2);
+    }
+
+    #[test]
+    fn breaker_opens_after_threshold() {
+        let mut router = Router::new(
+            vec![gateway("a", Err(GwError::Network("down".into())))],
+            vec!["a".to_string()],
+            2,
+            60_000,
+        );
+        assert!(router.chat(&[Message::user("1")], 10).is_err());
+        assert!(router.chat(&[Message::user("2")], 10).is_err());
+        let before = router.attempts.len();
+        assert!(router.chat(&[Message::user("3")], 10).is_err());
+        assert_eq!(router.attempts.len(), before, "open breaker must not be tried");
+    }
+
+    #[test]
+    fn rate_limit_parks_the_gateway() {
+        let mut router = Router::new(
+            vec![
+                gateway("a", Err(GwError::RateLimited { retry_after_ms: 60_000 })),
+                gateway("b", Ok("ok")),
+            ],
+            vec!["a".to_string(), "b".to_string()],
+            2,
+            1000,
+        );
+        assert_eq!(router.chat(&[Message::user("x")], 10).unwrap().gateway, "b");
+        assert!(router.state[0].parked_until_ms > now_ms());
+    }
+
+    #[test]
+    fn a_403_html_body_is_reported_as_non_json() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 14\r\n\r\n<html>no</html>")
+                .unwrap();
+        });
+        let config = GatewayConfig {
+            name: "test".to_string(),
+            enabled: true,
+            base_url: format!("http://127.0.0.1:{}", port),
+            models: vec!["test".to_string()],
+            api_key: None,
+            ctx_limit: 1,
+        };
+        let gateway = OpenAiGateway::new(config, 1000, None);
+        let error = gateway.chat(&[Message::user("hi")], 8).unwrap_err();
+        assert!(error.message().contains("status 403"));
+        assert!(error.message().contains("not JSON"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn all_failing_returns_last_error() {
+        let mut router = Router::new(vec![gateway("a", Err(GwError::Status { status: 500, message: "boom".into() }))], vec![], 5, 10);
+        let error = router.chat(&[Message::user("x")], 10).unwrap_err();
+        assert!(error.message().contains("500"));
+    }
+}

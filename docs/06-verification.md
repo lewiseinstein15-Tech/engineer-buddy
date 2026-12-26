@@ -9,11 +9,11 @@ Rattle's sense, and this crate does not have it yet.
 
 | Claim | Status | What establishes it |
 |---|---|---|
-| The sources are syntactically valid Rust-subset Rattle | **Checked** | `scripts/rustc-check.sh` (host `rustc`, `cargo check --tests`, 0 errors) |
+| The sources are syntactically valid Rust-subset Rattle | **Checked** | `buddy-next/scripts/rustc-check.sh` (host `rustc`, `cargo check --tests`, 0 errors) |
 | The sources are accepted by the *Rattle* compiler | **Checked** | stage 1 compiles the crate to an object, `imports` + `cc` + `link` produce `build/native/buddy`, and it runs; see `11-native-build.md` |
 | Memory safety, no use-after-free, no data races | **Checked** for safe code, **by the type system** | the compiler rejects any `unsafe` it cannot account for; the six foreign declarations are the whole boundary, and no theorem covers them |
-| 114 behavioural tests pass | **Tested** | `scripts/rattle-test.sh` → `114 passed, 0 failed` |
-| Every function of the crate is proved | **Proved** | `theorem` with no `--trial` writes `build/proof/theorem-crate`, exit 0, 25 s; `scripts/rattle-prove.sh` reports all 23 modules `proved` |
+| 114 behavioural tests pass | **Tested** | `buddy-next/scripts/rattle-test.sh` → `114 passed, 0 failed` |
+| Every function of the crate is proved | **Proved** | `theorem` with no `--trial` writes `build/proof/theorem-crate`, exit 0, 25 s; `buddy-next/scripts/rattle-prove.sh` reports all 23 modules `proved` |
 | The shell policy rejects the commands it claims to | **Tested**, not proven | `shell::tests`, 19 allowed shapes, 10 rejected shapes |
 
 Two of these are worth saying twice. First: a clean `cargo check` is *necessary
@@ -130,7 +130,7 @@ state. The prover assumes nothing about what any of the six returns. So:
   crate's theorem for every function at once — 48 MB, 25 s, exit 0;
 - the *executable* still has no verdict, because a verdict links the theorem of
   every crate below and this port proves only the program's own crate; so
-  `scripts/rattle-native.sh` passes `--unproved` to say so (§5.3);
+  `buddy-next/scripts/rattle-native.sh` passes `--unproved` to say so (§5.3);
 - the memory-safety properties in §2 are consequences of the *type system*,
   which the compiler enforced, not results of a proof.
 
@@ -147,18 +147,18 @@ inputs and one layout; this port supplies all three itself:
 
 | what the steps need | what Bazel does | what the port does |
 | --- | --- | --- |
-| `--logic-hashes` | `bazel/hash_library.sh` over `stated_logic` | `scripts/logic_hashes.py`, over the same `logic/` and `antt/` libraries |
-| `--checked-logic` | the `logic` step's cache | `scripts/rattle-logic.sh`, which runs that step: 42 libraries, 20 s |
+| `--logic-hashes` | `bazel/hash_library.sh` over `stated_logic` | `buddy-next/scripts/logic_hashes.py`, over the same `logic/` and `antt/` libraries |
+| `--checked-logic` | the `logic` step's cache | `buddy-next/scripts/rattle-logic.sh`, which runs that step: 42 libraries, 20 s |
 | one layout for relative paths | a sandbox per action | `build/proof/tree`, one symlink per crate, every step run from its root |
 
-`scripts/rattle-prove.sh` runs the lot: the kernel, `contracts` for the seven
+`buddy-next/scripts/rattle-prove.sh` runs the lot: the kernel, `contracts` for the seven
 library crates below (`core os access heap global alloc std`), then `theorem`
 for the crate. A crate's `.rts` records its inputs by path and is refused as
-stale when they stop resolving, which is why the tree exists: `core/src/lib.rt`
+stale when they stop resolving, which is why the tree exists: `buddy-next/rattle/core/src/lib.rt`
 and `buddy/src/main.rt` both resolve from its root.
 
 ```
-$ scripts/rattle-prove.sh
+$ buddy-next/scripts/rattle-prove.sh
 contracts core: ok      contracts heap: ok     contracts alloc: ok
 contracts os: ok        contracts global: ok   contracts std: ok
 contracts access: ok
@@ -181,14 +181,14 @@ whole-crate theorem looks like when every function has one.
 the run also writes the crate's theorem, which is the artifact a verdict reads:
 
 ```
-$ scripts/rattle-prove.sh --theorem
+$ buddy-next/scripts/rattle-prove.sh --theorem
 …
 whole crate: 0 foreign functions block a verdict (see logs/theorem-all.log)
 theorem whole crate: written (48075523 bytes, see logs/theorem-crate.log)
 ```
 
 The library crates are not a formality: `contracts` checks every `.antt` in
-`core/specs` (328 files) and the impl proofs under `core/proofs/Impls`, and it
+`buddy-next/rattle/core/specs` (328 files) and the impl proofs under `buddy-next/rattle/core/proofs/Impls`, and it
 runs the AnTT checker over each one. Core takes 20 s, std 31 s, the rest under
 6 s each; the cache makes a second run a no-op.
 
@@ -279,8 +279,8 @@ below the crate rather than inside it.
 
 - A verdict links the theorems of every crate below the program, dependencies
   first, and this port proves the program's crate only: the seven library crates
-  have their `contracts` checked (`core/specs`, 328 files, and the impl proofs
-  under `core/proofs/Impls`), but not their theorems. Bazel builds those with
+  have their `contracts` checked (`buddy-next/rattle/core/specs`, 328 files, and the impl proofs
+  under `buddy-next/rattle/core/proofs/Impls`), but not their theorems. Bazel builds those with
   `rattle_library(..., sliced = True)` and 8-12 GB per theorem; a machine with
   16 GB and four cores is not the place to run seven of them, so the port leaves
   them out and says so instead of pretending.
@@ -302,18 +302,18 @@ than trusts:
 
 | claim | where | result |
 | --- | --- | --- |
-| `ascii_lower` never panics | `core/src/text.rt` | proved |
-| `ascii_upper` never panics | `core/src/text.rt` | proved |
-| `tool_key` never panics | `core/src/text.rt` | proved |
-| `lower_chars` never panics | `core/src/text.rt` | proved |
-| `is_ident` never panics | `core/src/policy.rt` | proved |
-| `estimate_tokens` never panics | `core/src/tokens.rt` | proved, after the prover rejected the first version |
-| `message` never panics | `core/src/paths.rt` | proved |
-| `is_parent` never panics | `core/src/paths.rt` | proved: a `match` on the segment |
-| `adds_nothing` never panics | `core/src/paths.rt` | proved: the same |
-| `fold_pieces` never panics | `core/src/paths.rt` | proved: `pop` and `push` on a `Vec` |
-| `resolve_in_root` never panics | `core/src/paths.rt` | proved: no hostile path reaches an unwrap or a slice bound |
-| `fold_pieces` keeps only names | `core/src/paths.rt` | proved: every piece of the joined path satisfies `specs.IsName`, so a resolved path cannot leave its root |
+| `ascii_lower` never panics | `buddy-next/rattle/core/src/text.rt` | proved |
+| `ascii_upper` never panics | `buddy-next/rattle/core/src/text.rt` | proved |
+| `tool_key` never panics | `buddy-next/rattle/core/src/text.rt` | proved |
+| `lower_chars` never panics | `buddy-next/rattle/core/src/text.rt` | proved |
+| `is_ident` never panics | `buddy-next/rattle/core/src/policy.rt` | proved |
+| `estimate_tokens` never panics | `buddy-next/rattle/core/src/tokens.rt` | proved, after the prover rejected the first version |
+| `message` never panics | `buddy-next/rattle/core/src/paths.rt` | proved |
+| `is_parent` never panics | `buddy-next/rattle/core/src/paths.rt` | proved: a `match` on the segment |
+| `adds_nothing` never panics | `buddy-next/rattle/core/src/paths.rt` | proved: the same |
+| `fold_pieces` never panics | `buddy-next/rattle/core/src/paths.rt` | proved: `pop` and `push` on a `Vec` |
+| `resolve_in_root` never panics | `buddy-next/rattle/core/src/paths.rt` | proved: no hostile path reaches an unwrap or a slice bound |
+| `fold_pieces` keeps only names | `buddy-next/rattle/core/src/paths.rt` | proved: every piece of the joined path satisfies `specs.IsName`, so a resolved path cannot leave its root |
 
 The last one is a property of the *result*, not just of not-panicking, and it is
 the one that carries a security claim: `paths::resolve_in_root` joins the pieces
@@ -385,14 +385,14 @@ rather than by a test.
 
 Two facts about the setup are worth recording, since both were needed:
 
-- `#![targets("x86_64-linux")]` had to be added to `core/src/main.rt`. Without
+- `#![targets("x86_64-linux")]` had to be added to `buddy-next/rattle/core/src/main.rt`. Without
   it a `usize` is 32 bits or 64 at the prover's discretion, and `add-allowed`
   goals cannot be discharged even when they are true.
 - the spec and the proofs are separate arguments to `theorem`: `--spec
-  Lib.antt=core/specs/Lib.antt --antt Lib.antt=core/proofs/Lib.antt`. Passing
+  Lib.antt=buddy-next/rattle/core/specs/Lib.antt --antt Lib.antt=buddy-next/rattle/core/proofs/Lib.antt`. Passing
   the spec as `--antt` silently gives the prover an empty proof file, so the
   default tactic in `proofs/Lib.antt` never runs.
-- `proofs/Invariants.antt` is a third argument, and `scripts/rattle-prove.sh`
+- `proofs/Invariants.antt` is a third argument, and `buddy-next/scripts/rattle-prove.sh`
   did not pass it until a contract about a loop made the omission visible. The
   prover reads a loop invariant from that file and only from it; without the
   flag every loop's invariant is `⊤`, which cannot be told apart from "the
@@ -417,7 +417,7 @@ in place.
 #### What a verdict would still need
 
 `theorem` over the whole crate stops at six functions, all of them declared in
-one file, `core/src/os.rt`:
+one file, `buddy-next/rattle/core/src/os.rt`:
 
 ```
 error: a proved function uses `buddy::os::fork`, which is foreign and unsafe
@@ -459,7 +459,7 @@ on each declaration, and the prover assumes nothing about what they return, so
 no proof here rests on a syscall's answer. The header of `os.rt` says all of
 this, and no other file declares a foreign function.
 
-`scripts/rattle-native.sh` still passes `--unproved`, and the reason is no
+`buddy-next/scripts/rattle-native.sh` still passes `--unproved`, and the reason is no
 longer any function of this crate: with the six declared as they now are,
 `theorem` reports zero foreign functions blocking a verdict, and writes the
 crate's theorem. What a verdict for the *executable* still needs is §5.3: the
@@ -498,7 +498,7 @@ paths-fold_pieces-loop-piece-preserved known =
 
 The two lemmas are `specs/Lemmas.antt`'s `All-take` (a prefix of a list of names
 is names, via `at_take` and `at_bound` from
-`core/specs/Lemmas/Unsafe/Elements.antt`) and `All-snoc` (appending a name to a
+`buddy-next/rattle/core/specs/Lemmas/Unsafe/Elements.antt`) and `All-snoc` (appending a name to a
 list of names is names). The push arm needs the pushed piece's three conjuncts:
 `adds_nothing` gives the first two and `is_parent` gives the third, and each
 `ensures` clause is one field of the call's record — which is why the proof
@@ -514,7 +514,7 @@ that.
 
 ```bash
 cd /workspace/rattle-src/rattle && ./bootstrap.sh     # stages 0-5; hours
-cd /workspace/project && scripts/rattle-native.sh \
+cd /workspace/project && buddy-next/scripts/rattle-native.sh \
   --compiler /workspace/rattle-src/rattle/build/stage4/rattle   # 1.9 s cold
-node tests/e2e_loop.mjs build/native/buddy --signals  # 14/14 against the real binary
+node compare/runner/e2e_loop.mjs build/native/buddy --signals  # 14/14 against the real binary
 ```

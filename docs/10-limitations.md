@@ -23,7 +23,7 @@ What remains true and must not be blurred:
 - **No theorem has been checked by the Rattle prover.** The prover exists from
   stage 2 on, but this crate has no verdict: the compiler refuses a proved
   build of it, because `os.rt` is foreign.
-  The contracts in `core/src` are written and unchecked; `12-rattle-
+  The contracts in `buddy-next/rattle/core/src` are written and unchecked; `12-rattle-
   compatibility.md` lists them.
 - **The crate's own `#[test]` functions have not run under Rattle's harness.**
   The bootstrap compiler has no test runner (no `test-list` step, no `build`
@@ -142,7 +142,7 @@ These are inside modules that exist, and are the first things to fix:
 1. **Cancellation — ported.** `signals.rt` installs a SIGINT handler that sets
    an `AtomicBool`; the loop checks it at each step boundary and stops with
    `cancelled: interrupted by SIGINT at a step boundary`. Tested by
-   `tests/e2e_loop.mjs --signals`. Two caveats: the interrupt lands *after* the
+   `compare/runner/e2e_loop.mjs --signals`. Two caveats: the interrupt lands *after* the
    in-flight model call returns (the HTTP read is not interruptible), and the
    signal handler is an FFI import like `spawn`, so it is outside the proofs.
 2. **`ask` — ported, both ways.** A headless run treats `ask` as `deny` and says
@@ -193,7 +193,7 @@ reference pass reads every file twice and buys a hint, not a truth.
    are built, the native column is an optimizing build, and stages 2–4 emit
    byte-identical code for this crate. What is left is running the crate's
    tests under Rattle's own harness (`test-list` + a driver)~~ — done:
-   `scripts/rattle-test.sh` runs all 114 as Rattle's own machine code, one
+   `buddy-next/scripts/rattle-test.sh` runs all 114 as Rattle's own machine code, one
    process per test, and they pass. The `rustc` mirror agrees where `cargo` is
    available.
 3. ~~Write contracts and proofs so the crate can have a verdict~~ — done for the

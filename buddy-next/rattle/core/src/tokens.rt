@@ -1,0 +1,179 @@
+// tokens.rt — token accounting.
+// Plain English: This file counts tokens from gateway usage when available, otherwise from a clearly labelled estimate.
+//
+// Two honest sources of truth, in order of preference: what the gateway
+// reports, and a chars/4 estimate that is labelled as an estimate. /cost must
+// never present an estimate as a measurement.
+
+#![dialect(Rust)]
+
+use crate::json::Json;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Reported,
+    Estimated,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+}
+
+impl Usage {
+    pub fn total(&self) -> usize {
+        self.prompt_tokens + self.completion_tokens
+    }
+
+    pub fn add(&mut self, other: Usage) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+    }
+}
+
+/// chars → tokens, rounded up so an estimate never under-reports.
+///
+/// `#[never_panics]` is a claim the prover checks: `chars / 4` is at most
+/// `(2^64 - 1) / 4`, so adding one cannot overflow, and `4` is not zero.
+#[never_panics]
+// Plain English: This is only an estimate; reported gateway usage wins over it.
+pub fn estimate_tokens(chars: usize) -> usize {
+    let whole = chars / 4;
+    if chars % 4 == 0 { whole } else { whole + 1 }
+}
+
+/// Pull usage out of a gateway JSON body. Handles OpenAI-compatible
+/// `usage.{prompt,completion,total}_tokens`, camelCase variants and Ollama's
+/// `prompt_eval_count` / `eval_count`.
+pub fn extract_usage(body: &Json) -> Option<Usage> {
+    let usage = body.get("usage").filter(|u| matches!(u, Json::Obj(_)));
+    let field = |names: &[&str], fallback: Option<&str>| -> Option<usize> {
+        for name in names {
+            if let Some(value) = usage.and_then(|u| u.get(name)).and_then(|v| v.as_usize()) {
+                return Some(value);
+            }
+        }
+        if let Some(name) = fallback {
+            if let Some(value) = body.get(name).and_then(|v| v.as_usize()) {
+                return Some(value);
+            }
+        }
+        None
+    };
+
+    let prompt = field(&["prompt_tokens", "promptTokens"], Some("prompt_eval_count"));
+    let completion = field(&["completion_tokens", "completionTokens", "eval_count"], Some("eval_count"));
+    if prompt.is_none() && completion.is_none() {
+        return None;
+    }
+    Some(Usage {
+        prompt_tokens: prompt.unwrap_or(0),
+        completion_tokens: completion.unwrap_or(0),
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ledger {
+    pub calls: usize,
+    pub usage: Usage,
+    pub estimated_chars_in: usize,
+    pub estimated_chars_out: usize,
+    pub source: Option<Source>,
+}
+
+impl Ledger {
+    pub fn new() -> Ledger {
+        Ledger { calls: 0, usage: Usage::default(), estimated_chars_in: 0, estimated_chars_out: 0, source: None }
+    }
+
+    /// Record one model call. Reported usage wins; otherwise the chars are
+    /// remembered and reported as an estimate.
+    pub fn record(&mut self, reported: Option<Usage>, chars_in: usize, chars_out: usize) {
+        self.calls += 1;
+        match reported {
+            Some(usage) => {
+                self.usage.add(usage);
+                self.source = Some(Source::Reported);
+            }
+            None => {
+                self.estimated_chars_in += chars_in;
+                self.estimated_chars_out += chars_out;
+                if self.source.is_none() {
+                    self.source = Some(Source::Estimated);
+                }
+            }
+        }
+    }
+
+    pub fn total_tokens(&self) -> usize {
+        self.usage.total()
+            + estimate_tokens(self.estimated_chars_in)
+            + estimate_tokens(self.estimated_chars_out)
+    }
+
+    pub fn summary(&self) -> String {
+        let label = match self.source {
+            Some(Source::Reported) => "reported by gateway",
+            Some(Source::Estimated) => "estimated (chars/4)",
+            None => "no calls yet",
+        };
+        format!(
+            "{} call(s), ~{} tokens in / ~{} out ({}), total ~{}",
+            self.calls,
+            self.usage.prompt_tokens + estimate_tokens(self.estimated_chars_in),
+            self.usage.completion_tokens + estimate_tokens(self.estimated_chars_out),
+            label,
+            self.total_tokens()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json;
+
+    #[test]
+    fn estimates_round_up() {
+        assert_eq!(estimate_tokens(0), 0);
+        assert_eq!(estimate_tokens(1), 1);
+        assert_eq!(estimate_tokens(4), 1);
+        assert_eq!(estimate_tokens(5), 2);
+    }
+
+    #[test]
+    fn reads_openai_usage() {
+        let body = json::parse("{\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}").unwrap();
+        let usage = extract_usage(&body).unwrap();
+        assert_eq!(usage.prompt_tokens, 10);
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.total(), 15);
+    }
+
+    #[test]
+    fn reads_ollama_usage() {
+        let body = json::parse("{\"prompt_eval_count\":7,\"eval_count\":3}").unwrap();
+        let usage = extract_usage(&body).unwrap();
+        assert_eq!(usage.prompt_tokens, 7);
+        assert_eq!(usage.completion_tokens, 3);
+    }
+
+    #[test]
+    fn absent_usage_is_none() {
+        let body = json::parse("{\"choices\":[]}").unwrap();
+        assert!(extract_usage(&body).is_none());
+    }
+
+    #[test]
+    fn ledger_labels_its_source() {
+        let mut ledger = Ledger::new();
+        ledger.record(None, 40, 8);
+        assert_eq!(ledger.source, Some(Source::Estimated));
+        assert_eq!(ledger.total_tokens(), 12);
+        let mut reported = Ledger::new();
+        reported.record(Some(Usage { prompt_tokens: 3, completion_tokens: 4 }), 0, 0);
+        assert_eq!(reported.source, Some(Source::Reported));
+        assert_eq!(reported.total_tokens(), 7);
+    }
+}

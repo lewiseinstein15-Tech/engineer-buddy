@@ -4,7 +4,7 @@ Three targets, measured separately and never conflated:
 
 | Target | Binary | Compiled by | What a number about it means |
 |---|---|---|---|
-| **A — original** | `reference/src/index.js` | Node 24 | the shipped implementation |
+| **A — original** | `buddy-js/src/index.js` | Node 24 | the shipped implementation |
 | **B — mirror** | `build/buddy-rustc` | `rustc -O` | the port's *design*, on Rust's codegen, linker and std |
 | **C — native** | `build/native/buddy` | the Rattle compiler | the port as Rattle actually builds it |
 
@@ -13,13 +13,13 @@ intermediate reference, not a Rattle result: when a mirror number and a native
 number disagree, the difference is the compiler, and nothing else. Only C may
 be described as Rattle performance.
 
-`bench/compare.mjs` measures whichever of B and C exist and labels each column
+`compare/bench/compare.mjs` measures whichever of B and C exist and labels each column
 with its provenance. Its output is `docs/08a-microbench.md`, regenerated on
 every run. This page keeps the analysis and the live-model results.
 
 ## Microbenchmarks (generated)
 
-See [08a-microbench.md](08a-microbench.md) for the method. `bench/compare.mjs`
+See [08a-microbench.md](08a-microbench.md) for the method. `compare/bench/compare.mjs`
 regenerates that file on every run; the numbers below are from the run of
 2026-12-19T18:55Z, all three targets present, 2,000 iterations, load average
 0.34 (idle host, which matters — see the note on load below).
@@ -117,7 +117,7 @@ user actually waits for: four real coding tasks, run through both
 implementations, against the same model, in a fresh workspace each time, with
 an objective check of the result afterwards.
 
-Run: 2026-12-19T07:05Z, `node bench/live_tasks.mjs`. Model
+Run: 2026-12-19T07:05Z, `node compare/bench/live_tasks.mjs`. Model
 `nvidia/nemotron-3-ultra-550b` via the keyless BlockRun relay, `maxSteps 12`,
 `maxTokens 2048`, `permissions.defaultMode: allow` (the original ran with
 `--yolo`, its equivalent gate). This run used the current port: harness, skills,
@@ -164,16 +164,16 @@ Reading the numbers honestly:
   port's column is the host-rustc mirror), and nothing about long multi-file
   refactors where prompt size stops mattering and planning quality dominates.
 
-Reproduce: `node bench/live_tasks.mjs` (needs network, `tests/model_proxy.mjs`,
+Reproduce: `node compare/bench/live_tasks.mjs` (needs network, `compare/runner/model_proxy.mjs`,
 and `BUDDY_RATTLE_BIN=$(pwd)/build/buddy-rustc`). Results land in
-`bench/live-results.json`.
+`compare/bench/live-results.json`.
 
 ## End-to-end tasks with the model taken out
 
 The live run above cannot separate the binary from the network. This one can: a
 scripted model answers on loopback in microseconds, so what is left in the
 measured time is startup, protocol parsing, tool dispatch, file I/O and the loop
-itself. `node bench/fake_task_timing.mjs 5` runs the same fix-bug task five
+itself. `node compare/bench/fake_task_timing.mjs 5` runs the same fix-bug task five
 times per implementation, in a fresh workspace each time, and checks the file
 afterwards.
 

@@ -37,7 +37,7 @@ jobs:
         with:
           node-version: 22
       - name: Unit tests
-        run: npm --prefix reference run test:ci
+        run: npm --prefix buddy-js run test:ci
   net:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -45,7 +45,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: buddy-net unit and TLS tests
-        run: scripts/net-test.sh
+        run: buddy-next/scripts/net-test.sh
 
   # The `.rt` rules are copied from the Rattle-enabled Linguist fork. This job
   # re-reads that fork at the pinned commit and fails if the checked-in table
@@ -62,14 +62,14 @@ jobs:
       - name: Fetch the pinned Linguist fork
         run: |
           set -euo pipefail
-          REF=$(node -p "require('./reference/src/agent/linguist-rt.json').commit")
+          REF=$(node -p "require('./buddy-js/src/agent/linguist-rt.json').commit")
           git clone -q --filter=blob:none --no-checkout https://github.com/lewis-root/linguist.git .linguist
           git -C .linguist checkout -q "$REF"
       - name: Regenerate and compare
         run: |
           set -euo pipefail
-          node reference/scripts/sync-linguist-rt.mjs .linguist /tmp/linguist-rt.json
-          diff -u reference/src/agent/linguist-rt.json /tmp/linguist-rt.json
+          node buddy-js/scripts/sync-linguist-rt.mjs .linguist /tmp/linguist-rt.json
+          diff -u buddy-js/src/agent/linguist-rt.json /tmp/linguist-rt.json
 
   # Full parity with the Ruby gem needs the fork's native extensions; that
   # requirement lives here alone. Informational while the fork's gem build is
@@ -92,7 +92,7 @@ jobs:
       - name: Fetch the pinned Linguist fork
         run: |
           set -euo pipefail
-          REF=$(node -p "require('./reference/src/agent/linguist-rt.json').commit")
+          REF=$(node -p "require('./buddy-js/src/agent/linguist-rt.json').commit")
           git clone -q --filter=blob:none --no-checkout https://github.com/lewis-root/linguist.git .linguist
           git -C .linguist checkout -q "$REF"
       - name: Build the gem's native extensions
@@ -111,7 +111,7 @@ jobs:
       - name: Compare Buddy's answers with the gem
         env:
           LINGUIST_PATH: ${{ github.workspace }}/.linguist
-        run: node --import ./reference/test/setup.mjs --test reference/test/language.test.js
+        run: node --import ./buddy-js/test/setup.mjs --test buddy-js/test/language.test.js
       # continue-on-error keeps this job advisory; the annotation still makes a
       # failure visible on the run page instead of a silent green check.
       - name: Report advisory failure
@@ -157,7 +157,7 @@ jobs:
         with:
           node-version: 22
       - name: Brain health check (keyless)
-        run: node reference/src/index.js doctor
+        run: node buddy-js/src/index.js doctor
 
   self-review:
     if: >-
@@ -193,10 +193,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           PR="${{ github.event.pull_request.number || github.event.issue.number }}"
-          node "$GITHUB_WORKSPACE/engine/reference/src/index.js" pr-review \
+          node "$GITHUB_WORKSPACE/engine/buddy-js/src/index.js" pr-review \
             --repo "${{ github.repository }}" \
             --pr "$PR" \
-            --config "$GITHUB_WORKSPACE/engine/reference/buddy.config.json" \
+            --config "$GITHUB_WORKSPACE/engine/buddy-js/buddy.config.json" \
             --repo-dir "$GITHUB_WORKSPACE/target"
 
   self-triage:
@@ -214,7 +214,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          node reference/src/index.js triage \
+          node buddy-js/src/index.js triage \
             --repo "${{ github.repository }}" \
             --issue "${{ github.event.issue.number }}" \
             --repo-dir "$GITHUB_WORKSPACE"
@@ -264,7 +264,7 @@ jobs:
           BODY: ${{ github.event.comment.body }}
         run: |
           ISSUE_NUM="$(printf '%s\n' "$BODY" | head -1 | grep -oE '#[0-9]+' | head -1 | tr -d '#')"
-          node reference/src/index.js fix-issue \
+          node buddy-js/src/index.js fix-issue \
             --repo "${{ github.repository }}" \
             --issue "${ISSUE_NUM:-${{ github.event.issue.number }}}" \
             --repo-dir "$GITHUB_WORKSPACE"
@@ -274,7 +274,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          node reference/src/index.js dep-audit \
+          node buddy-js/src/index.js dep-audit \
             --repo "${{ github.repository }}" \
             --repo-dir "$GITHUB_WORKSPACE"
 
@@ -283,7 +283,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          node reference/src/index.js release-notes \
+          node buddy-js/src/index.js release-notes \
             --repo "${{ github.repository }}" \
             --post-issue "${{ github.event.issue.number }}"
 
@@ -294,7 +294,7 @@ jobs:
           NUMBER: ${{ github.event.issue.number }}
         run: |
           node -e "
-            import('./reference/src/commands.js').then(m => {
+            import('./buddy-js/src/commands.js').then(m => {
               const body = m.helpMarkdown();
               const gh = process.env.GITHUB_API || 'https://api.github.com';
               fetch(\`\${gh}/repos/\${process.env.GITHUB_REPOSITORY}/issues/\${process.env.NUMBER}/comments\`, {
@@ -326,6 +326,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          node reference/src/index.js dep-audit \
+          node buddy-js/src/index.js dep-audit \
             --repo "${{ github.repository }}" \
             --repo-dir "$GITHUB_WORKSPACE"

@@ -6,14 +6,14 @@ node_modules/
 .DS_Store
 coverage/
 .buddy/
-scripts/*-frames/
+buddy-next/scripts/*-frames/
 
 # Rattle port
 build/
 target/
-reference/node_modules/
-core/bazel-*
-net/target/
+buddy-js/node_modules/
+buddy-next/rattle/core/bazel-*
+buddy-next/rust/buddy-net/target/
 
 # Raw model replies are debug-only and local
-bench/*raw*reply*
+compare/bench/*raw*reply*

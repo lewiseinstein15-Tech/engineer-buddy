@@ -62,9 +62,9 @@ before deciding whether to keep a declaration, and the decision is per call:
 | `signal` | **isolated** | cannot be wrapped: the handler must become an integer, and Rattle has no function-to-integer cast |
 
 So five moved behind a contract and six stayed. All six live in
-`core/src/os.rt` and nowhere else; `spawn.rt` and `signals.rt` import from it.
+`buddy-next/rattle/core/src/os.rt` and nowhere else; `spawn.rt` and `signals.rt` import from it.
 The count is not a claim of verification — it is the size of the surface that a
-verdict would still have to assume — and `scripts/rattle-prove.sh` prints it.
+verdict would still have to assume — and `buddy-next/scripts/rattle-prove.sh` prints it.
 
 ## 4. The TLS gap, stated precisely
 

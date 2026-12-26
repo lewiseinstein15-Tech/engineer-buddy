@@ -7,8 +7,8 @@ implementations of it.
 
 | | Directory | Language | How it runs |
 |---|---|---|---|
-| **Buddy Code Original (JavaScript reference)** | `reference/` | JavaScript, Node 20+, zero npm dependencies | `node reference/src/index.js` |
-| **Buddy Code Rattle** | `core/` | Rattle (Anthropic's Rust-like dependently-typed language) | `scripts/rattle-native.sh` → `build/native/buddy` |
+| **Buddy Code Original (JavaScript reference)** | `buddy-js/` | JavaScript, Node 20+, zero npm dependencies | `node buddy-js/src/index.js` |
+| **Buddy Code Rattle** | `buddy-next/rattle/core/` | Rattle (Anthropic's Rust-like dependently-typed language) | `buddy-next/scripts/rattle-native.sh` → `build/native/buddy` |
 
 The JavaScript implementation is the behavioural reference: it is vendored
 here at upstream commit `d69162f` (`lewiseinstein15-Tech/engineer-buddy`
@@ -44,7 +44,7 @@ refused with `error: this step's executable has no verdict, so it needs
 These are actual Xvfb/xterm window captures, not terminal renderings made from
 saved text. The windows were 80 columns wide with DejaVu Sans Mono at 16-18pt.
 No credentials, private paths, or private code are shown. The Rattle binary is
-`build/native/buddy`; the TLS helper is `net/target/release/buddy-net`.
+`build/native/buddy`; the TLS helper is `buddy-next/rust/buddy-net/target/release/buddy-net`.
 
 ### Startup
 
@@ -103,10 +103,10 @@ the reference's larger catalogue. The main missing areas are:
   verify orchestrator.
 - **Presentation:** the rich TUI, markdown/vim/diff views, and the full slash
   command set. Rattle has 11 slash commands plus `!cmd` and `#note`; the
-  reference has 38 commands.
+  reference has 69 slash commands; the old 38 figure came from an earlier audit list that excluded aliases and predates several commands.
 - **Verification boundary:** module theorems are proved, but the executable
-  remains unproved at the six foreign declarations in `core/src/os.rt`.
-- **HTTPS:** the core intentionally remains HTTP-only. `net/` is the separate
+  remains unproved at the six foreign declarations in `buddy-next/rattle/core/src/os.rt`.
+- **HTTPS:** the core intentionally remains HTTP-only. `buddy-next/rust/buddy-net/` is the separate
   Rust TLS boundary; direct `https://` in `http.rt` is refused.
 
 `docs/09-compatibility.md` and `docs/10-limitations.md` carry the complete,
@@ -115,7 +115,7 @@ feature-by-feature list.
 ## Run the JavaScript reference
 
 ```bash
-cd reference
+cd buddy-js
 node src/index.js --version
 node src/index.js                       # REPL
 node src/index.js -p "summarise src/util.js"
@@ -132,20 +132,20 @@ cd /workspace/rattle-src/rattle && ./bootstrap.sh
 
 # 2. The agent, with an optimizing compiler (stage 2 or later).
 cd /path/to/this/repo
-scripts/rattle-native.sh --compiler /workspace/rattle-src/rattle/build/stage4/rattle
+buddy-next/scripts/rattle-native.sh --compiler /workspace/rattle-src/rattle/build/stage4/rattle
 #    -> build/native/buddy (1.9 s cold, 0.27 s warm)
-#    stage 1 also works, and emits unoptimized code: scripts/rattle-native.sh
+#    stage 1 also works, and emits unoptimized code: buddy-next/scripts/rattle-native.sh
 
 # 3. Ask the prover (no Bazel; ~4 min cold, seconds warm).
-scripts/rattle-prove.sh      # contracts for the libraries, then the crate's theorems
+buddy-next/scripts/rattle-prove.sh      # contracts for the libraries, then the crate's theorems
 
 # 4. Talk to a model. Plain HTTP connects directly; HTTPS goes through
-#    buddy-net (net/target/release/buddy-net) at net.proxyUrl.
-cp core/buddy.config.json .
-scripts/net-test.sh
+#    buddy-net (buddy-next/rust/buddy-net/target/release/buddy-net) at net.proxyUrl.
+cp buddy-next/rattle/core/buddy.config.json .
+buddy-next/scripts/net-test.sh
 build/native/buddy doctor
 build/native/buddy capabilities      # the tool, command and skill registry as JSON
-build/native/buddy -p "read core/src/json.rt and explain the parser"
+build/native/buddy -p "read buddy-next/rattle/core/src/json.rt and explain the parser"
 ```
 
 `build.sh` is the older path: it drives `rattle build`, which needs a stage-2
@@ -154,28 +154,28 @@ sources also build and test under the host Rust compiler, which is what the
 mirror column of the benchmarks measures:
 
 ```bash
-scripts/rattle-test.sh                # 129 passed; 0 failed
-scripts/rustc-check.sh --release     # -> build/buddy-rustc
+buddy-next/scripts/rattle-test.sh                # 129 passed; 0 failed
+buddy-next/scripts/rustc-check.sh --release     # -> build/buddy-rustc
 ```
 
 ## Tests
 
 ```bash
-node tests/e2e_loop.mjs build/native/buddy           # 16/16: the whole loop, Rattle binary
-node tests/e2e_loop.mjs build/native/buddy --signals # 16/16: plus Ctrl+C
-node tests/cli-surface.mjs build/native/buddy        # 16/16: CLI and safety parity
-npm --prefix reference run test:ci                   # 1,878 pass, 11 skipped: JavaScript reference
-scripts/net-test.sh                                  # 21/21: buddy-net TLS tests
-scripts/core-net-test.sh                             # 6/6: core -> buddy-net -> TLS
+node compare/runner/e2e_loop.mjs build/native/buddy           # 16/16: the whole loop, Rattle binary
+node compare/runner/e2e_loop.mjs build/native/buddy --signals # 16/16: plus Ctrl+C
+node compare/runner/cli-surface.mjs build/native/buddy        # 16/16: CLI and safety parity
+npm --prefix buddy-js run test:ci                   # 1,878 pass, 11 skipped: JavaScript reference
+buddy-next/scripts/net-test.sh                                  # 21/21: buddy-net TLS tests
+buddy-next/scripts/core-net-test.sh                             # 6/6: core -> buddy-net -> TLS
 ```
 
 ## Benchmarks
 
 ```bash
-node bench/bench_original.mjs 2000    # the original
+node compare/bench/bench_original.mjs 2000    # the original
 build/native/buddy bench 2000         # the port, as Rattle builds it (JSON on stdout)
 build/buddy-rustc bench 2000          # the port through rustc -O, for comparison
-node bench/compare.mjs 2000           # all three, writes docs/08a-microbench.md
+node compare/bench/compare.mjs 2000           # all three, writes docs/08a-microbench.md
 ```
 
 `docs/08-benchmarks.md` is generated by that last command and carries its own
@@ -202,15 +202,23 @@ do and do not say.
 
 ```
 .
-├── reference/            the Node implementation, unmodified
-├── core/                the Rattle implementation
-│   ├── src/             23 modules: the loop, the router, the tools, the policy
-│   ├── specs/Lib.antt   the contract vocabulary (empty: the claims need none yet)
-│   └── proofs/Lib.antt  the default tactic
-├── net/                 buddy-net: the Rust TLS helper
-├── bench/               microbenchmarks for both, and the comparison report
-├── scripts/             rattle-native.sh (the Rattle build), rattle-test.sh (the 129
-│                        tests), rattle-prove.sh (the prover), rustc-check.sh (the mirror)
-├── build.sh             the stage-2 path: `rattle build`
-└── docs/                build, test, proof, compatibility and limitation records
+├── buddy-js/             the old Node implementation, bug-fix only
+├── buddy-next/
+│   ├── rattle/core/      Rattle agent core: loop, router, tools, policy
+│   │   ├── src/          23 modules
+│   │   ├── specs/        contract vocabulary
+│   │   └── proofs/       proof tactics
+│   ├── rust/
+│   │   ├── buddy-net/    TLS helper
+│   │   ├── buddy-tui/    Rust TUI (next step)
+│   │   ├── buddy-tools/  Rust tool host (next step)
+│   │   └── buddy-host/   process link, sessions (next step)
+│   └── scripts/          Rattle build/test/prove and buddy-net scripts
+├── compare/
+│   ├── runner/           cross-implementation e2e and CLI checks
+│   ├── tests/            network tests and Rattle harness
+│   ├── bench/            microbenchmarks and comparison reports
+│   ├── tasks/            same-task corpus
+│   └── results/          committed result summaries
+└── docs/                 audit, plan, build, test, proof and limitation records
 ```

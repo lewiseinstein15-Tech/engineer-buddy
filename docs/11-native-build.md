@@ -2,7 +2,7 @@
 
 This document is the record of the toolchain work: what the Rattle compiler is,
 how this machine builds it, what it can and cannot compile, and the exact
-command sequence that turns `core/src/*.rt` into a native executable.
+command sequence that turns `buddy-next/rattle/core/src/*.rt` into a native executable.
 
 Nothing in this file is a claim about performance. Numbers from the rustc mirror
 are labelled as such in `08-benchmarks.md`.
@@ -16,7 +16,7 @@ cores with 32 GiB of memory". The pipeline in `bootstrap.sh` is:
 | Stage | What builds it | What it is |
 |---|---|---|
 | 0 | Cargo (Rust) | `antt`, the proof assistant and term evaluator |
-| 1 | AnTT, via `reference/stage0/stage0.sh` | a slow compiler with no prover |
+| 1 | AnTT, via `buddy-js/stage0/stage0.sh` | a slow compiler with no prover |
 | 2 | stage 1 | the whole compiler, with the prover |
 | 3 | stage 2 | the same, at dev optimisation |
 | 4, 5 | stage 4 / 5 | O3, and a byte-for-byte identical rebuild |
@@ -52,7 +52,7 @@ export ANTT_CACHE_DIR=$PWD/build/stage1/antt-cache
 cp build/stage1/bootstrap.crates build/stage1.crates     # if missing
 JOBS=2 WORK=$PWD/build/stage1/bootstrap.work \
   SKIPPED=$PWD/bootstrap/skipped UNCOMPILED=$PWD/bootstrap/uncompiled \
-  reference/stage0/stage0.sh --unproved build/stage1.crates build/stage1/bootstrap
+  buddy-js/stage0/stage0.sh --unproved build/stage1.crates build/stage1/bootstrap
 ```
 
 `JOBS` is normally `MemAvailable / 4.3 GiB`, capped at the core count. With
@@ -102,7 +102,7 @@ Two consequences:
    rattle link --unproved --crate-name buddy --output buddy --image image OBJECTS..
    ```
 
-   `build.sh` does this when `core/src/spawn.rt` is in the crate.
+   `build.sh` does this when `buddy-next/rattle/core/src/spawn.rt` is in the crate.
 
 ## 3. Building the program
 
@@ -137,7 +137,7 @@ $R link --unproved --crate-name buddy --image $OUT/obj/image \
     --output $OUT/buddy $OUT/obj/*.o
 ```
 
-`scripts/rattle-native.sh` is exactly this, with the seven library objects
+`buddy-next/scripts/rattle-native.sh` is exactly this, with the seven library objects
 cached in `build/native/libs/` so a program rebuild costs seconds rather than
 minutes.
 
@@ -178,7 +178,7 @@ current `build/native/buddy` (831 kB) is built by stage 4 and runs the same:
 
 ```
 $ build/native/buddy --version
-buddy (rattle) v0.1.0-rattle
+buddy (rattle) v0.5.0
 ```
 
 ### 3.4 Stage 1's baseline generator
@@ -225,11 +225,11 @@ link build/stage3/rattle build/stage4 rattle --image $image
 
 Stages 2 and up have a `bodies` step that stage 1 does not, and their `object`
 takes bodies and optimizes them instead of compiling source at `--baseline`.
-`scripts/rattle-native.sh` detects which compiler it was given and uses the
+`buddy-next/scripts/rattle-native.sh` detects which compiler it was given and uses the
 right path:
 
 ```bash
-scripts/rattle-native.sh --compiler /workspace/rattle-src/rattle/build/stage4/rattle
+buddy-next/scripts/rattle-native.sh --compiler /workspace/rattle-src/rattle/build/stage4/rattle
 ```
 
 That is how `build/native/buddy` is built now. It is byte-identical to the
